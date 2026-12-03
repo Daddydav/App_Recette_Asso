@@ -13,9 +13,37 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.popup import Popup
 import configparser
 
+#if platform == 'android':
+#    from android.permissions import request_permissions, Permission
+#    request_permissions([Permission.READ_EXTERNAL_STORAGE, Permission.WRITE_EXTERNAL_STORAGE])
+
 if platform == 'android':
+    from jnius import autoclass
     from android.permissions import request_permissions, Permission
-    request_permissions([Permission.READ_EXTERNAL_STORAGE, Permission.WRITE_EXTERNAL_STORAGE])
+
+def verifier_acces_fichiers_android():
+    """Vérifie l'accès complet aux fichiers (Android 11+) et ouvre les paramètres si besoin."""
+    if platform != 'android':
+        return True
+
+    BuildVersion = autoclass('android.os.Build$VERSION')
+    # Android 11 correspond à SDK_INT >= 30
+    if BuildVersion.SDK_INT >= 30:
+        Environment = autoclass('android.os.Environment')
+        if not Environment.isExternalStorageManager():
+            PythonActivity = autoclass('org.kivy.android.PythonActivity')
+            Intent = autoclass('android.content.Intent')
+            Settings = autoclass('android.provider.Settings')
+            Uri = autoclass('android.net.Uri')
+
+            activity = PythonActivity.mActivity
+            uri = Uri.parse("package:" + activity.getPackageName())
+            intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, uri)
+            activity.startActivity(intent)
+            return False
+    else:
+        request_permissions([Permission.READ_EXTERNAL_STORAGE, Permission.WRITE_EXTERNAL_STORAGE])
+    return True
 class LotoUniversel(BoxLayout):
     def __init__(self, **kwargs):
         super(LotoUniversel, self).__init__(**kwargs)
@@ -32,6 +60,8 @@ class LotoUniversel(BoxLayout):
         self.cur_stats = {p['id']: 0 for p in self.produits}
         self.glob_stats = {p['id']: 0 for p in self.produits}
         self.grand_total_argent = 0.0
+        self.total_especes = 0.0
+        self.total_carte = 0.0
         self.cur_prix_vente = 0.0
         self.historique_ventes = []
 
@@ -99,6 +129,8 @@ class LotoUniversel(BoxLayout):
                 with open(self.path_txt, "r") as f:
                     data = json.load(f)
                     self.grand_total_argent = data.get('total', 0.0)
+                    self.total_especes = data.get('total_especes', self.grand_total_argent)
+                    self.total_carte = data.get('total_carte', 0.0)
                     historique = data.get('historique_ventes')
                     if historique is not None:
                         self.historique_ventes = historique
@@ -205,11 +237,23 @@ class LotoUniversel(BoxLayout):
                               size_hint_y=None, height=dp(90), color=(0.2, 0.6, 1, 1))
         self.add_widget(self.lbl_payer)
 
-        # Bouton Valider
-        btn_v = Button(text="VALIDER LA VENTE", size_hint_y=None, height=dp(80),
-                      background_color=(0.1, 0.7, 0.2, 1), font_size='22sp', bold=True)
-        btn_v.bind(on_press=self.valider_vente)
-        self.add_widget(btn_v)
+        # Boutons de validation par mode de paiement
+        actions_paiement = BoxLayout(
+            orientation='horizontal', size_hint_y=None, height=dp(85), spacing=dp(10)
+        )
+        btn_especes = Button(
+            text="VALIDER\nLIQUIDE", background_color=(0.1, 0.7, 0.2, 1),
+            font_size='20sp', bold=True
+        )
+        btn_especes.bind(on_press=lambda instance: self.valider_vente(instance, 'especes'))
+        btn_carte = Button(
+            text="VALIDER\nCARTE BANCAIRE", background_color=(0.1, 0.45, 0.75, 1),
+            font_size='20sp', bold=True
+        )
+        btn_carte.bind(on_press=lambda instance: self.valider_vente(instance, 'carte'))
+        actions_paiement.add_widget(btn_especes)
+        actions_paiement.add_widget(btn_carte)
+        self.add_widget(actions_paiement)
 
     def ouvrir_editeur_produits(self, instance):
         contenu = BoxLayout(orientation='vertical', spacing=dp(8), padding=dp(10))
@@ -342,6 +386,8 @@ class LotoUniversel(BoxLayout):
                 json.dump({
                     'stats': self.glob_stats,
                     'total': self.grand_total_argent,
+                    'total_especes': self.total_especes,
+                    'total_carte': self.total_carte,
                     'historique_ventes': self.historique_ventes
                 }, f, ensure_ascii=False)
             os.replace(chemin_temporaire, self.path_txt)
@@ -370,10 +416,17 @@ class LotoUniversel(BoxLayout):
             self.cur_prix_vente = sum(self.cur_stats[p['id']] * p['prix'] for p in self.produits)
             self.lbl_payer.text = f"À PAYER : {self.cur_prix_vente:.2f} €"
 
-    def valider_vente(self, instance):
+    def valider_vente(self, instance, mode_paiement):
         # On vérifie si on a au moins un produit à vendre
         #if self.cur_prix_vente <= 0:
         #    return
+
+        if mode_paiement == 'especes':
+            self.total_especes += self.cur_prix_vente
+        elif mode_paiement == 'carte':
+            self.total_carte += self.cur_prix_vente
+        else:
+            raise ValueError(f"Mode de paiement inconnu : {mode_paiement}")
 
         # On transfère les compteurs temporaires vers les compteurs globaux
         for p in self.produits:
@@ -433,21 +486,50 @@ class LotoUniversel(BoxLayout):
                 ws.write(row_idx, 3, ligne['quantite'] * ligne['prix'], fmt_money)
                 row_idx += 1
             
-            ws.write(row_idx + 1, 2, "TOTAL GÉNÉRAL", fmt_res)
-            ws.write(row_idx + 1, 3, self.grand_total_argent, fmt_res_money)
+            row_idx += 1
+            ws.write(row_idx, 2, "TOTAL LIQUIDE", fmt_res)
+            ws.write(row_idx, 3, self.total_especes, fmt_res_money)
+            row_idx += 1
+            ws.write(row_idx, 2, "TOTAL CARTE BANCAIRE", fmt_res)
+            ws.write(row_idx, 3, self.total_carte, fmt_res_money)
+            row_idx += 1
+            ws.write(row_idx, 2, "TOTAL GÉNÉRAL", fmt_res)
+            ws.write(row_idx, 3, self.grand_total_argent, fmt_res_money)
             wb.close()
         except Exception as e:
             print(f"Erreur lors de la sauvegarde du fichier Excel : {e}")
+
 class LotoApp(App):
     def build(self):
-        if platform == 'android':
-            request_permissions([
-                Permission.READ_EXTERNAL_STORAGE, 
-                Permission.WRITE_EXTERNAL_STORAGE,
-                Permission.MANAGE_EXTERNAL_STORAGE
-            ])
         self.icon = "icon.png"
-        return LotoUniversel()
-    
+        self.racine = LotoUniversel()
+        return self.racine
+
+    def on_start(self):
+        # Vérifie la permission au premier lancement
+        verifier_acces_fichiers_android()
+
+    def on_resume(self):
+        # S'exécute quand vous revenez des paramètres Android vers l'application
+        if platform == 'android':
+            Environment = autoclass('android.os.Environment')
+            if Environment.isExternalStorageManager():
+                # Recharge la config et la session maintenant que l'accès est autorisé
+                self.racine.path_json, self.racine.path_xlsx, self.racine.path_txt = self.racine.get_all_paths()
+                self.racine.produits = self.racine.charger_config_json()
+                self.racine.restaurer_session_txt()
+                self.racine.create_interface()
+
 if __name__ == '__main__':
     LotoApp().run()
+    
+#class LotoApp(App):
+#    def build(self):
+#        if platform == 'android':
+#            request_permissions([
+#                Permission.READ_EXTERNAL_STORAGE, 
+#                Permission.WRITE_EXTERNAL_STORAGE,
+#                Permission.MANAGE_EXTERNAL_STORAGE
+#            ])
+#        self.icon = "icon.png"
+#        return LotoUniversel()
