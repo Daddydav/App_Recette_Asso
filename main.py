@@ -12,6 +12,9 @@ from kivy.utils import platform
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.popup import Popup
 import configparser
+from buvette_server import demarrer_serveur_buvette, ajouter_commande_buvette
+from printer import imprimer_ticket_async, demander_permissions_bluetooth, imprimer_qrcode_async
+from qr_widget import QRCodeWidget
 
 #if platform == 'android':
 #    from android.permissions import request_permissions, Permission
@@ -64,6 +67,8 @@ class LotoUniversel(BoxLayout):
         self.total_carte = 0.0
         self.cur_prix_vente = 0.0
         self.historique_ventes = []
+        self.numero_commande = 1
+        self.mac_imprimante = "XX:XX:XX:XX:XX:XX"  # Remplacez par l'adresse MAC
 
         self.restaurer_session_txt()
         self.create_interface()
@@ -131,6 +136,7 @@ class LotoUniversel(BoxLayout):
                     self.grand_total_argent = data.get('total', 0.0)
                     self.total_especes = data.get('total_especes', self.grand_total_argent)
                     self.total_carte = data.get('total_carte', 0.0)
+                    self.numero_commande = data.get('numero_commande', 1)
                     historique = data.get('historique_ventes')
                     if historique is not None:
                         self.historique_ventes = historique
@@ -157,6 +163,38 @@ class LotoUniversel(BoxLayout):
                 print(f"Erreur lors de la restauration de la session : {e}")
         for produit in self.produits:
             self.glob_stats.setdefault(produit['id'], 0)
+
+    def imprimer_qr_buvette(self, instance):
+        from buvette_server import obtenir_ip_locale
+        ip = obtenir_ip_locale()
+        if ip == "127.0.0.1":
+            self.afficher_message(
+                "Réseau manquant",
+                "Activez d'abord le Wi-Fi ou le partage\nde connexion sur ce téléphone."
+            )
+            return
+
+        url = f"http://{ip}:8080"
+        self.url_buvette = url
+
+        # Si l'imprimante Bluetooth est configurée sur Android, on imprime aussi le ticket
+        imprime_ok = False
+        if platform == 'android' and self.mac_imprimante != "XX:XX:XX:XX:XX:XX":
+            imprimer_qrcode_async(self.mac_imprimante, url)
+            imprime_ok = True
+
+        # Affichage systématique du QR code à l'écran
+        contenu = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(15))
+        contenu.add_widget(QRCodeWidget(url=url, size_hint=(1, 1)))
+        info_txt = f"{url}\n(Ticket envoyé à l'imprimante)" if imprime_ok else url
+        contenu.add_widget(Label(text=info_txt, size_hint_y=None, height=dp(50), halign='center'))
+        btn_fermer = Button(text="FERMER", size_hint_y=None, height=dp(48))
+        contenu.add_widget(btn_fermer)
+
+        popup = Popup(title="Scanner pour ouvrir la buvette", content=contenu, size_hint=(0.9, 0.7))
+        btn_fermer.bind(on_press=popup.dismiss)
+        popup.open()
+
 
     def create_interface(self):
         self.clear_widgets()
@@ -197,6 +235,12 @@ class LotoUniversel(BoxLayout):
         header.add_widget(Label(text=f"SESSION CUMULÉE : {self.grand_total_argent:.2f}€",
                                 font_size='16sp', color=(0.8, 0.8, 0.8, 1)))
         header.add_widget(btn_produits)
+        btn_qr = Button(
+            text="QR", size_hint=(None, None), size=(dp(48), dp(48)),
+            bold=True, background_color=(0.85, 0.55, 0.1, 1)
+        )
+        btn_qr.bind(on_press=self.imprimer_qr_buvette)
+        header.add_widget(btn_qr)
     
         self.add_widget(header)
 
@@ -388,6 +432,7 @@ class LotoUniversel(BoxLayout):
                     'total': self.grand_total_argent,
                     'total_especes': self.total_especes,
                     'total_carte': self.total_carte,
+                    'numero_commande': self.numero_commande,
                     'historique_ventes': self.historique_ventes
                 }, f, ensure_ascii=False)
             os.replace(chemin_temporaire, self.path_txt)
@@ -417,9 +462,9 @@ class LotoUniversel(BoxLayout):
             self.lbl_payer.text = f"À PAYER : {self.cur_prix_vente:.2f} €"
 
     def valider_vente(self, instance, mode_paiement):
-        # On vérifie si on a au moins un produit à vendre
-        #if self.cur_prix_vente <= 0:
-        #    return
+        # On vérifie si on a au moins un produit à vendre (évite les tickets vides)
+        if not any(q > 0 for q in self.cur_stats.values()):
+            return
 
         if mode_paiement == 'especes':
             self.total_especes += self.cur_prix_vente
@@ -428,13 +473,16 @@ class LotoUniversel(BoxLayout):
         else:
             raise ValueError(f"Mode de paiement inconnu : {mode_paiement}")
 
+        articles_ticket = []
+        total_vente = self.cur_prix_vente
+
         # On transfère les compteurs temporaires vers les compteurs globaux
         for p in self.produits:
             p_id = p['id']
-            # C'est ici que l'erreur 'c10' arrivait si on forçait l'ID
             quantite = self.cur_stats[p_id]
             self.glob_stats[p_id] = self.glob_stats.get(p_id, 0) + quantite
             if quantite > 0:
+                articles_ticket.append(f"{quantite}x {p['nom']}")
                 ligne_existante = next((
                     ligne for ligne in self.historique_ventes
                     if ligne['id'] == p_id and ligne['nom'] == p['nom']
@@ -449,16 +497,36 @@ class LotoUniversel(BoxLayout):
                         'prix': p['prix'],
                         'quantite': quantite
                     })
-            self.cur_stats[p_id] = 0 # On remet à zéro pour la prochaine vente
-            
-        self.grand_total_argent += self.cur_prix_vente
+            self.cur_stats[p_id] = 0  # On remet à zéro pour la prochaine vente
+
+        # 1. Envoi vers l'écran web de la buvette
+        ajouter_commande_buvette(
+            numero=self.numero_commande,
+            articles=articles_ticket,
+            heure=datetime.now().strftime("%H:%M")
+        )
+
+        # 2. Impression du ticket client sur l'imprimante Bluetooth
+        if platform == 'android' and self.mac_imprimante != "XX:XX:XX:XX:XX:XX":
+            imprimer_ticket_async(
+                adresse_mac=self.mac_imprimante,
+                numero_cmd=self.numero_commande,
+                articles=articles_ticket,
+                total=total_vente
+            )
+
+        # Incrémentation du numéro pour le prochain client
+        self.numero_commande += 1
+
+        self.grand_total_argent += total_vente
         self.cur_prix_vente = 0.0
-        
-        # On sauvegarde les changements
+
+        # On sauvegarde les changements (incluant le nouveau numero_commande)
         self.sauvegarde_fichiers()
-        
+
         # On rafraîchit l'affichage
         self.create_interface()
+
 
     def sauvegarde_fichiers(self):
         # 1. Sauvegarde TXT (Format JSON pour être plus robuste)
@@ -508,6 +576,12 @@ class LotoApp(App):
     def on_start(self):
         # Vérifie la permission au premier lancement
         verifier_acces_fichiers_android()
+        demander_permissions_bluetooth()
+        #url_buvette = demarrer_serveur_buvette(port=8080)
+        self.racine.url_buvette = demarrer_serveur_buvette(port=8080)
+        self.racine.create_interface()
+
+        # Affichez cette URL (ex: http://192.168.43.1:8080) dans un petit Label sur votre écran de caisse
 
     def on_resume(self):
         # S'exécute quand vous revenez des paramètres Android vers l'application
