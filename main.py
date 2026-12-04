@@ -2,6 +2,7 @@ import os, xlsxwriter, json, math
 from datetime import datetime
 from kivy.app import App
 from kivy.graphics import Color, Line
+from kivy.clock import Clock
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.label import Label
 from kivy.uix.button import Button
@@ -11,9 +12,10 @@ from kivy.metrics import dp
 from kivy.utils import platform
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.popup import Popup
+from kivy.uix.spinner import Spinner
 import configparser
-from buvette_server import demarrer_serveur_buvette, ajouter_commande_buvette
-from printer import imprimer_ticket_async, demander_permissions_bluetooth, imprimer_qrcode_async
+from buvette_server import demarrer_serveur_buvette, ajouter_commande_buvette, synchroniser_produits_buvette, est_produit_epuise
+from printer import imprimer_ticket_async, demander_permissions_bluetooth, imprimer_qrcode_async, lister_imprimantes_appairees
 from qr_widget import QRCodeWidget
 
 #if platform == 'android':
@@ -68,10 +70,39 @@ class LotoUniversel(BoxLayout):
         self.cur_prix_vente = 0.0
         self.historique_ventes = []
         self.numero_commande = 1
-        self.mac_imprimante = "XX:XX:XX:XX:XX:XX"  # Remplacez par l'adresse MAC
+        self.mac_imprimante = self.charger_mac_imprimante()
 
         self.restaurer_session_txt()
+        synchroniser_produits_buvette(
+            self.produits,
+            callback_ui=lambda: Clock.schedule_once(lambda dt: self.create_interface(), 0)
+        )
         self.create_interface()
+
+    def _chemin_ini(self):
+        if platform == 'android':
+            from android.storage import primary_external_storage_path
+            return os.path.join(primary_external_storage_path(), 'Download', 'configuration.ini')
+        return 'configuration.ini'
+
+    def charger_mac_imprimante(self):
+        path_ini = self._chemin_ini()
+        config = configparser.ConfigParser()
+        if os.path.exists(path_ini):
+            config.read(path_ini, encoding='utf-8')
+            return config.get('Config', 'mac_imprimante', fallback='XX:XX:XX:XX:XX:XX')
+        return 'XX:XX:XX:XX:XX:XX'
+
+    def sauvegarder_mac_imprimante(self, nouvelle_mac):
+        path_ini = self._chemin_ini()
+        config = configparser.ConfigParser()
+        if os.path.exists(path_ini):
+            config.read(path_ini, encoding='utf-8')
+        if not config.has_section('Config'):
+            config.add_section('Config')
+        config.set('Config', 'mac_imprimante', nouvelle_mac)
+        with open(path_ini, 'w', encoding='utf-8') as f:
+            config.write(f)
 
     def charger_fich_conf(self):
         # Chemin vers le fichier ini dans Download
@@ -252,21 +283,30 @@ class LotoUniversel(BoxLayout):
         for p in self.produits:
             row = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(65), spacing=dp(10))
             
-            # Label Nom + Total cumulé discret
-            # Avant (plante si l'ID n'existe pas dans les stats)
+            epuise = est_produit_epuise(p['id'])
             total_cumul = self.glob_stats.get(p['id'], 0)
-            txt_prod = f"{p['nom']}\n({p['prix']}€)\nTotal: {total_cumul}"
-            row.add_widget(Label(text=txt_prod, size_hint_x=0.4, font_size='18sp', bold=True, halign='center'))
-            
-            # Boutons +/-
+            etat_txt = " [ÉPUISÉ]" if epuise else ""
+            txt_prod = f"{p['nom']}{etat_txt}\n({p['prix']}€)\nTotal: {total_cumul}"
+            row.add_widget(Label(
+                text=txt_prod, size_hint_x=0.4, font_size='18sp', bold=True, halign='center',
+                color=(1, 0.35, 0.35, 1) if epuise else (1, 1, 1, 1)
+            ))
+
             btn_m = Button(text="-", size_hint_x=0.2, font_size='25sp', bold=True, background_color=(1.0, 0.0, 0.0, 1))
             btn_m.bind(on_press=lambda x, pid=p['id']: self.modifier_quantite(pid, -1))
-            
+
             lbl_qte = Label(text=str(self.cur_stats.get(p['id'], 0)),
                             size_hint_x=0.2, font_size='24sp', bold=True)
             setattr(self, f"lbl_cur_{p['id']}", lbl_qte)
-            
-            btn_p = Button(text="+", size_hint_x=0.2, font_size='25sp', bold=True, background_color=(0.0, 1.0, 0.0, 1))
+
+            btn_p = Button(
+                text="X" if epuise else "+",
+                size_hint_x=0.2,
+                font_size='25sp',
+                bold=True,
+                disabled=epuise,
+                background_color=(0.4, 0.4, 0.4, 1) if epuise else (0.0, 1.0, 0.0, 1)
+            )
             btn_p.bind(on_press=lambda x, pid=p['id']: self.modifier_quantite(pid, 1))
             
             row.add_widget(btn_m); row.add_widget(lbl_qte); row.add_widget(btn_p)
@@ -334,6 +374,29 @@ class LotoUniversel(BoxLayout):
 
         btn_ajouter = Button(text="AJOUTER UN PRODUIT", size_hint_y=None, height=dp(45))
         contenu.add_widget(btn_ajouter)
+        # --- SÉLECTEUR D'IMPRIMANTE BLUETOOTH ---
+        appareils_bt = lister_imprimantes_appairees()  # {nom: mac}
+        options_bt = ["Aucune imprimante"] + [f"{nom} ({mac})" for nom, mac in appareils_bt.items()]
+
+        # Pré-sélection de l'imprimante déjà enregistrée si présente
+        texte_actuel = "Aucune imprimante"
+        for nom, mac in appareils_bt.items():
+            if mac == self.mac_imprimante:
+                texte_actuel = f"{nom} ({mac})"
+                break
+        if texte_actuel == "Aucune imprimante" and self.mac_imprimante != "XX:XX:XX:XX:XX:XX":
+            texte_actuel = f"Enregistrée ({self.mac_imprimante})"
+            options_bt.append(texte_actuel)
+
+        ligne_imprimante = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(48), spacing=dp(5))
+        ligne_imprimante.add_widget(Label(text="Imprimante :", size_hint_x=0.32, bold=True))
+        spinner_imprimante = Spinner(
+            text=texte_actuel,
+            values=options_bt,
+            size_hint_x=0.68
+        )
+        ligne_imprimante.add_widget(spinner_imprimante)
+        contenu.add_widget(ligne_imprimante)
 
         actions = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(50), spacing=dp(8))
         btn_annuler = Button(text="ANNULER")
@@ -387,6 +450,16 @@ class LotoUniversel(BoxLayout):
 
                 self.sauvegarder_session_txt()
                 self.sauvegarder_config_json(nouveaux_produits)
+                # Extraction de l'adresse MAC sélectionnée dans le Spinner
+                choix_bt = spinner_imprimante.text
+                if "(" in choix_bt and choix_bt.endswith(")"):
+                    nouvelle_mac = choix_bt.split("(")[-1][:-1]
+                else:
+                    nouvelle_mac = "XX:XX:XX:XX:XX:XX"
+
+                self.mac_imprimante = nouvelle_mac
+                self.sauvegarder_mac_imprimante(nouvelle_mac)
+                synchroniser_produits_buvette(self.produits)
             except (OSError, ValueError, TypeError) as e:
                 self.afficher_message("Enregistrement impossible", str(e))
                 return
@@ -454,6 +527,8 @@ class LotoUniversel(BoxLayout):
         popup.open()
 
     def modifier_quantite(self, pid, delta):
+        if delta > 0 and est_produit_epuise(pid):
+            return
         if self.cur_stats[pid] + delta + self.glob_stats.get(pid, 0) >= 0: # On ne peut pas vendre plus que ce qu'on a
             self.cur_stats[pid] += delta
             getattr(self, f"lbl_cur_{pid}").text = str(self.cur_stats[pid])
