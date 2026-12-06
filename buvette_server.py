@@ -20,7 +20,6 @@ def obtenir_ip_locale():
         s.close()
     return ip
 
-
 def synchroniser_produits_buvette(liste_produits, callback_ui=None):
     """Initialise les produits disponibles et enregistre le rafraîchissement Kivy."""
     global produits_buvette, callback_rupture_kivy
@@ -32,11 +31,10 @@ def synchroniser_produits_buvette(liste_produits, callback_ui=None):
             {
                 "id": p["id"],
                 "nom": p["nom"],
-                "epuise": anciens_etats.get(p["id"], False)
+                "epuise": anciens_etats.get(p["id"], False) or p.get("epuise_auto", False)
             }
             for p in liste_produits
         ]
-
 
 def est_produit_epuise(pid: str) -> bool:
     with verrou:
@@ -44,7 +42,6 @@ def est_produit_epuise(pid: str) -> bool:
             if p["id"] == pid:
                 return p.get("epuise", False)
     return False
-
 
 def ajouter_commande_buvette(numero: int, articles: list[str], heure: str = ""):
     with verrou:
@@ -102,8 +99,11 @@ HTML_ECRAN_BUVETTE = """<!DOCTYPE html>
   </div>
 
   <div class="stock-panel">
-    <div class="stock-titre">DISPONIBILITÉ PRODUITS (cliquer pour signaler une rupture à la caisse) :</div>
-    <div id="stockListe" class="stock-liste"></div>
+    <div class="stock-titre" onclick="basculerPanneauStock()" style="cursor:pointer; display:flex; justify-content:space-between; align-items:center; margin-bottom:0;">
+      <span>📦 STOCKS / RUPTURES <span id="badgeRupture" style="color:#ff6b6b;"></span></span>
+      <span id="flecheStock">▼ Afficher</span>
+    </div>
+    <div id="stockListe" class="stock-liste" style="display:none; margin-top:10px;"></div>
   </div>
 
   <div id="conteneur" class="grille"></div>
@@ -145,6 +145,9 @@ async function rafraichir() {
     const etat = await res.json();
 
     // 1. Affichage des stocks
+    const nbEpuises = etat.produits.filter(p => p.epuise).length;
+    document.getElementById('badgeRupture').innerText = nbEpuises > 0 ? `(${nbEpuises} épuisé${nbEpuises > 1 ? 's' : ''})` : '';
+
     const stockDiv = document.getElementById('stockListe');
     stockDiv.innerHTML = etat.produits.map(p => `
       <button class="btn-stock ${p.epuise ? 'stock-ko' : 'stock-ok'}"
@@ -224,6 +227,18 @@ async function basculerStock(pid) {
     body: JSON.stringify({ id: pid })
   });
   rafraichir();
+}
+
+function basculerPanneauStock() {
+  const liste = document.getElementById('stockListe');
+  const fleche = document.getElementById('flecheStock');
+  if (liste.style.display === 'none') {
+    liste.style.display = 'flex';
+    fleche.innerText = '▲ Masquer';
+  } else {
+    liste.style.display = 'none';
+    fleche.innerText = '▼ Afficher';
+  }
 }
 
 setInterval(rafraichir, 1500);
