@@ -31,10 +31,12 @@ def synchroniser_produits_buvette(liste_produits, callback_ui=None):
             {
                 "id": p["id"],
                 "nom": p["nom"],
+                "categorie": p.get("categorie", "Buvette"),
                 "epuise": anciens_etats.get(p["id"], False) or p.get("epuise_auto", False)
             }
             for p in liste_produits
         ]
+
 
 def est_produit_epuise(pid: str) -> bool:
     with verrou:
@@ -43,13 +45,14 @@ def est_produit_epuise(pid: str) -> bool:
                 return p.get("epuise", False)
     return False
 
-def ajouter_commande_buvette(numero: int, articles: list[str], heure: str = ""):
+def ajouter_commande_buvette(numero: int, articles: list[str], heure: str = "", categorie: str = "Buvette"):
     with verrou:
         commandes_en_cours.append({
             "numero": numero,
             "articles": articles,
             "heure": heure,
-            "pris_par": None  # None = libre, sinon nom/ID du poste bénévole
+            "categorie": categorie,
+            "pris_par": None
         })
 
 
@@ -70,6 +73,7 @@ HTML_ECRAN_BUVETTE = """<!DOCTYPE html>
   .btn-stock { border: none; border-radius: 6px; padding: 8px 12px; font-size: 14px; font-weight: bold; cursor: pointer; }
   .stock-ok { background: #2e4d36; color: #a3f7b5; border: 1px solid #3c7a4b; }
   .stock-ko { background: #7a1c1c; color: #ffcccc; text-decoration: line-through; border: 1px solid #ff4d4d; }
+  .select-stand { background: #f8b400; color: #1e1e24; font-weight: bold; border: none; border-radius: 8px; padding: 8px 12px; font-size: 15px; cursor: pointer; }
 
   .grille { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 15px; }
   .carte { background: #2b2b36; border-radius: 10px; padding: 15px; border-left: 8px solid #f8b400;
@@ -95,7 +99,12 @@ HTML_ECRAN_BUVETTE = """<!DOCTYPE html>
 <body>
   <div class="topbar">
     <h1>COMMANDES (<span id="compteur">0</span>)</h1>
-    <div class="poste-badge" onclick="changerNomPoste()">👤 <span id="nomPoste"></span> ✎</div>
+    <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+      <select id="selectStand" class="select-stand" onchange="changerStand()">
+        <option value="TOUS">🏪 Tous les stands</option>
+      </select>
+      <div class="poste-badge" onclick="changerNomPoste()">👤 <span id="nomPoste"></span> ✎</div>
+    </div>
   </div>
 
   <div class="stock-panel">
@@ -126,6 +135,15 @@ function changerNomPoste() {
   }
 }
 
+let monStand = localStorage.getItem('stand_buvette') || 'TOUS';
+
+function changerStand() {
+  monStand = document.getElementById('selectStand').value;
+  localStorage.setItem('stand_buvette', monStand);
+  dernierNombreLibres = 0; // Réinitialise le compteur de bip pour le nouveau stand
+  rafraichir();
+}
+
 let dernierNombreLibres = 0;
 function jouerBip() {
   try {
@@ -144,20 +162,42 @@ async function rafraichir() {
     const res = await fetch('/api/etat');
     const etat = await res.json();
 
-    // 1. Affichage des stocks
-    const nbEpuises = etat.produits.filter(p => p.epuise).length;
+    // 0. Mise à jour dynamique de la liste des stands disponibles
+    const standsSet = new Set();
+    etat.produits.forEach(p => { if (p.categorie) standsSet.add(p.categorie); });
+    etat.commandes.forEach(c => { if (c.categorie) standsSet.add(c.categorie); });
+    if (monStand !== 'TOUS') standsSet.add(monStand);
+
+    const selectEl = document.getElementById('selectStand');
+    const optionsHtml = ['<option value="TOUS">🏪 Tous les stands</option>']
+      .concat([...standsSet].map(s => `<option value="${s}">📍 Stand : ${s}</option>`))
+      .join('');
+    if (selectEl.innerHTML !== optionsHtml) {
+      selectEl.innerHTML = optionsHtml;
+    }
+    selectEl.value = monStand;
+
+    // 1. Affichage des stocks (filtrés par stand)
+    const produitsFiltres = monStand === 'TOUS'
+      ? etat.produits
+      : etat.produits.filter(p => p.categorie === monStand);
+
+    const nbEpuises = produitsFiltres.filter(p => p.epuise).length;
     document.getElementById('badgeRupture').innerText = nbEpuises > 0 ? `(${nbEpuises} épuisé${nbEpuises > 1 ? 's' : ''})` : '';
 
     const stockDiv = document.getElementById('stockListe');
-    stockDiv.innerHTML = etat.produits.map(p => `
+    stockDiv.innerHTML = produitsFiltres.map(p => `
       <button class="btn-stock ${p.epuise ? 'stock-ko' : 'stock-ok'}"
               onclick="basculerStock('${p.id}')">
         ${p.epuise ? '⛔ ÉPUISÉ : ' : '✔ '} ${p.nom}
       </button>
     `).join('');
 
-    // 2. Affichage des commandes
-    const liste = etat.commandes;
+    // 2. Affichage des commandes (filtrées par stand)
+    const liste = monStand === 'TOUS'
+      ? etat.commandes
+      : etat.commandes.filter(c => c.categorie === monStand);
+
     document.getElementById('compteur').innerText = liste.length;
 
     const nbLibres = liste.filter(c => !c.pris_par).length;
@@ -167,7 +207,7 @@ async function rafraichir() {
     const conteneur = document.getElementById('conteneur');
     if (liste.length === 0) {
       conteneur.className = '';
-      conteneur.innerHTML = '<div class="vide">Aucune commande en attente</div>';
+      conteneur.innerHTML = `<div class="vide">Aucune commande en attente${monStand !== 'TOUS' ? ' pour ' + monStand : ''}</div>`;
       return;
     }
 
@@ -175,30 +215,35 @@ async function rafraichir() {
     conteneur.innerHTML = liste.map(cmd => {
       const estLibre = !cmd.pris_par;
       const estAMoi = cmd.pris_par === monPoste;
+      const catEsc = (cmd.categorie || '').replace(/'/g, "\\'");
       let classeCarte = 'carte';
       let badge = '';
       let boutons = '';
 
+      const catBadge = (monStand === 'TOUS' && cmd.categorie)
+        ? `<span style="background:#f8b400; color:#1e1e24; padding:2px 7px; border-radius:4px; font-size:13px; font-weight:bold; margin-left:8px; vertical-align:middle;">${cmd.categorie.toUpperCase()}</span>`
+        : '';
+
       if (estLibre) {
-        boutons = `<button class="action btn-prendre" onclick="actionCmd(${cmd.numero}, 'prendre')">✋ JE M'EN OCCUPE</button>`;
+        boutons = `<button class="action btn-prendre" onclick="actionCmd(${cmd.numero}, '${catEsc}', 'prendre')">✋ JE M'EN OCCUPE</button>`;
       } else if (estAMoi) {
         classeCarte += ' en-cours-moi';
         badge = `<div class="statut-tag tag-moi">En préparation par vous</div>`;
         boutons = `
-          <button class="action btn-servir" onclick="actionCmd(${cmd.numero}, 'servir')">✔ SERVIE</button>
-          <button class="action btn-liberer" onclick="actionCmd(${cmd.numero}, 'liberer')">↩</button>
+          <button class="action btn-servir" onclick="actionCmd(${cmd.numero}, '${catEsc}', 'servir')">✔ SERVIE</button>
+          <button class="action btn-liberer" onclick="actionCmd(${cmd.numero}, '${catEsc}', 'liberer')">↩</button>
         `;
       } else {
         classeCarte += ' en-cours-autre';
         badge = `<div class="statut-tag tag-autre">Prise par : ${cmd.pris_par}</div>`;
-        boutons = `<button class="action btn-liberer" onclick="actionCmd(${cmd.numero}, 'liberer')">Forcer libération</button>`;
+        boutons = `<button class="action btn-liberer" onclick="actionCmd(${cmd.numero}, '${catEsc}', 'liberer')">Forcer libération</button>`;
       }
 
       return `
         <div class="${classeCarte}">
           <div>
             <span class="heure">${cmd.heure}</span>
-            <div class="num">#${String(cmd.numero).padStart(3, '0')}</div>
+            <div class="num">#${String(cmd.numero).padStart(3, '0')}${catBadge}</div>
             ${badge}
             <ul>${cmd.articles.map(a => `<li>${a}</li>`).join('')}</ul>
           </div>
@@ -211,11 +256,11 @@ async function rafraichir() {
   }
 }
 
-async function actionCmd(numero, action) {
+async function actionCmd(numero, categorie, action) {
   await fetch('/api/commande', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ numero: numero, action: action, poste: monPoste })
+    body: JSON.stringify({ numero: numero, categorie: categorie, action: action, poste: monPoste })
   });
   rafraichir();
 }
@@ -279,23 +324,31 @@ class HandlerBuvette(BaseHTTPRequestHandler):
 
         if self.path == "/api/commande":
             num = payload.get("numero")
+            cat = payload.get("categorie")
             action = payload.get("action")
             poste = payload.get("poste", "Bénévole")
+
+            def correspond(cmd):
+                if cmd["numero"] != num:
+                    return False
+                if cat and cmd.get("categorie") != cat:
+                    return False
+                return True
 
             with verrou:
                 if action == "prendre":
                     for c in commandes_en_cours:
-                        # On verrouille uniquement si la commande est encore libre
-                        if c["numero"] == num and c["pris_par"] is None:
+                        if correspond(c) and c["pris_par"] is None:
                             c["pris_par"] = poste
                 elif action == "liberer":
                     for c in commandes_en_cours:
-                        if c["numero"] == num:
+                        if correspond(c):
                             c["pris_par"] = None
                 elif action == "servir":
-                    commandes_en_cours = [c for c in commandes_en_cours if c["numero"] != num]
+                    commandes_en_cours = [c for c in commandes_en_cours if not correspond(c)]
             self.send_response(200)
             self.end_headers()
+
         elif self.path == "/api/stock":
             pid = payload.get("id")
             with verrou:

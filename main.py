@@ -14,13 +14,20 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.popup import Popup
 from kivy.uix.spinner import Spinner
 import configparser
-from buvette_server import demarrer_serveur_buvette, ajouter_commande_buvette, synchroniser_produits_buvette, est_produit_epuise
-from printer import imprimer_ticket_async, demander_permissions_bluetooth, imprimer_qrcode_async, lister_imprimantes_appairees, imprimer_ticket_loto_async
+from buvette_server import (
+    demarrer_serveur_buvette, 
+    ajouter_commande_buvette, 
+    synchroniser_produits_buvette, 
+    est_produit_epuise
+)
 from qr_widget import QRCodeWidget
-
-#if platform == 'android':
-#    from android.permissions import request_permissions, Permission
-#    request_permissions([Permission.READ_EXTERNAL_STORAGE, Permission.WRITE_EXTERNAL_STORAGE])
+from kivy.uix.checkbox import CheckBox
+from printer import (
+    demander_permissions_bluetooth,
+    imprimer_qrcode_async,
+    lister_imprimantes_appairees,
+    imprimer_ticket_categorie_async
+)
 
 if platform == 'android':
     from jnius import autoclass
@@ -49,6 +56,7 @@ def verifier_acces_fichiers_android():
     else:
         request_permissions([Permission.READ_EXTERNAL_STORAGE, Permission.WRITE_EXTERNAL_STORAGE])
     return True
+
 class LotoUniversel(BoxLayout):
     def __init__(self, **kwargs):
         super(LotoUniversel, self).__init__(**kwargs)
@@ -59,7 +67,9 @@ class LotoUniversel(BoxLayout):
         self.path_json, self.path_xlsx, self.path_txt = self.get_all_paths()
 
         # Chargement des produits
-        self.produits = self.charger_config_json()
+        cfg = self.charger_config_json()
+        self.categories = cfg.get("categories", self.default_config()["categories"])
+        self.produits = cfg.get("produits", [])
         articles = self._articles_vendables()
         self.cur_stats = {a['id']: 0 for a in articles}
         self.glob_stats = {a['id']: 0 for a in articles}
@@ -72,6 +82,8 @@ class LotoUniversel(BoxLayout):
         self.derniere_impression = None
         self.numero_commande = 1
         self.mac_imprimante = self.charger_mac_imprimante()
+        self.categorie_active = None  # None = "Tout", sinon l'id de la catégorie
+
 
         self.restaurer_session_txt()
         synchroniser_produits_buvette(
@@ -107,41 +119,53 @@ class LotoUniversel(BoxLayout):
             config.write(f)
 
     def charger_fich_conf(self):
-        # Chemin vers le fichier ini dans Download
-        if platform == 'android':
-            from android.storage import primary_external_storage_path
-            path_ini = os.path.join(primary_external_storage_path(), 'Download', 'configuration.ini')
-        else:
-            path_ini = 'configuration.ini'
-
-        config = configparser.ConfigParser()
-
-        if os.path.exists(path_ini):
-            config.read(path_ini)
-            # On récupère les valeurs (en s'assurant qu'elles sont converties en float)
-            try:
-                s = config.get('Config', 'fich_conf', fallback='produits.json')
-                print("Succès", f"Fichier chargé depuis :\n{path_ini}")
-            except Exception as e:
-                print(f"Erreur de lecture ini, utilisation des prix par défaut: {e}")
+            # Chemin vers le fichier ini dans Download
+            if platform == 'android':
+                from android.storage import primary_external_storage_path
+                path_ini = os.path.join(primary_external_storage_path(), 'Download', 'configuration.ini')
+            else:
+                path_ini = 'configuration.ini'
+    
+            config = configparser.ConfigParser()
+    
+            if os.path.exists(path_ini):
+                config.read(path_ini)
+                # On récupère les valeurs (en s'assurant qu'elles sont converties en float)
+                try:
+                    s = config.get('Config', 'fich_conf', fallback='produits.json')
+                    print("Succès", f"Fichier chargé depuis :\n{path_ini}")
+                except Exception as e:
+                    print(f"Erreur de lecture ini, utilisation des prix par défaut: {e}")
+                    s = 'produits.json'
+            else:
                 s = 'produits.json'
-        else:
-            s = 'produits.json'
-
-        return s
+    
+            return s
 
     def get_all_paths(self):
-        date_s = datetime.now().strftime('%Y-%m-%d')
-        if platform == 'android':
-            from android.storage import primary_external_storage_path
-            base = os.path.join(primary_external_storage_path(), 'Download')
-        else:
-            base = os.getcwd()
-
-        return (os.path.join(base, self.charger_fich_conf()), 
-                os.path.join(base, f"Ventes_{date_s}.xlsx"), 
-                os.path.join(base, f".session_{date_s}.txt"))
+            date_s = datetime.now().strftime('%Y-%m-%d')
+            if platform == 'android':
+                from android.storage import primary_external_storage_path
+                base = os.path.join(primary_external_storage_path(), 'Download')
+            else:
+                base = os.getcwd()
     
+            return (os.path.join(base, self.charger_fich_conf()), 
+                    os.path.join(base, f"Ventes_{date_s}.xlsx"), 
+                    os.path.join(base, f".session_{date_s}.txt"))
+
+    def default_config(self):
+        return {
+            "categories": [
+                {"id": "cat_buvette", "nom": "Buvette", "imprimer": True, "numeroter": True, "envoyer_web": True},
+                {"id": "cat_cartons", "nom": "Cartons", "imprimer": True, "numeroter": False, "envoyer_web": False},
+                {"id": "cat_autres", "nom": "Jetons / Tombola", "imprimer": False, "numeroter": False, "envoyer_web": False}
+            ],
+            "produits": [
+                {"id": "item1", "nom": "Produit de Secours", "prix": 1.0, "categorie": "cat_buvette"}
+            ]
+        }
+
     def charger_config_json(self):
         if os.path.exists(self.path_json):
             try:
@@ -149,91 +173,94 @@ class LotoUniversel(BoxLayout):
                     content = f.read().strip()
                     if not content:
                         return self.default_config()
-                    return json.loads(content)
-            except PermissionError:
-                print("ERREUR : Accès refusé par Android. Vérifiez les permissions !")
-                return self.default_config()
+                    data = json.loads(content)
+                    # Migration automatique si l'ancien format (liste simple) est détecté
+                    if isinstance(data, list):
+                        defaut = self.default_config()
+                        for p in data:
+                            p.setdefault("categorie", "cat_buvette")
+                        return {"categories": defaut["categories"], "produits": data}
+                    return data
             except Exception as e:
                 print(f"Erreur lors de la lecture : {e}")
                 return self.default_config()
         return self.default_config()
 
-    def default_config(self):
-        return [{"id": "item1", "nom": "Produit de Secours", "prix": 1.0}]
-
     def restaurer_session_txt(self):
-        if os.path.exists(self.path_txt):
-            try:
-                with open(self.path_txt, "r") as f:
-                    data = json.load(f)
-                    self.grand_total_argent = data.get('total', 0.0)
-                    self.total_especes = data.get('total_especes', self.grand_total_argent)
-                    self.total_carte = data.get('total_carte', 0.0)
-                    self.numero_commande = data.get('numero_commande', 1)
-                    self.journal_commandes = data.get('journal_commandes', [])
-                    historique = data.get('historique_ventes')
-                    if historique is not None:
-                        self.historique_ventes = historique
-                        self.glob_stats = {}
-                        for ligne in historique:
-                            pid = ligne['id']
-                            self.glob_stats[pid] = self.glob_stats.get(pid, 0) + ligne['quantite']
-                    else:
-                        self.glob_stats.update(data.get('stats', {}))
-                        produits_par_id = {p['id']: p for p in self.produits}
-                        for pid, quantite in self.glob_stats.items():
-                            if quantite > 0:
-                                produit = produits_par_id.get(pid, {
-                                    'nom': f"Produit retiré ({pid})",
-                                    'prix': 0.0
-                                })
-                                self.historique_ventes.append({
-                                    'id': pid,
-                                    'nom': produit['nom'],
-                                    'prix': produit['prix'],
-                                    'quantite': quantite
-                                })
-            except (OSError, ValueError, TypeError, KeyError) as e:
-                print(f"Erreur lors de la restauration de la session : {e}")
-        #for produit in self.produits:
-        #    self.glob_stats.setdefault(produit['id'], 0)
-        for article in self._articles_vendables():
-            self.glob_stats.setdefault(article['id'], 0)
-            self.cur_stats.setdefault(article['id'], 0)
-
-    def _est_article_buvette(self, nom_article: str) -> bool:
-        """Retourne True si l'article doit être préparé par la buvette."""
-        nom_min = nom_article.lower()
-        # Exclut les produits marqués [loto] ou contenant les mots-clés du jeu
-        mots_exclus = ("[loto]", "carton", "plaque", "loto", "tombola")
-        return not any(mot in nom_min for mot in mots_exclus)
-
+            if os.path.exists(self.path_txt):
+                try:
+                    with open(self.path_txt, "r") as f:
+                        data = json.load(f)
+                        self.grand_total_argent = data.get('total', 0.0)
+                        self.total_especes = data.get('total_especes', self.grand_total_argent)
+                        self.total_carte = data.get('total_carte', 0.0)
+                        self.numero_commande = data.get('numero_commande', 1)
+                        self.journal_commandes = data.get('journal_commandes', [])
+                        historique = data.get('historique_ventes')
+                        if historique is not None:
+                            self.historique_ventes = historique
+                            self.glob_stats = {}
+                            for ligne in historique:
+                                pid = ligne['id']
+                                self.glob_stats[pid] = self.glob_stats.get(pid, 0) + ligne['quantite']
+                        else:
+                            self.glob_stats.update(data.get('stats', {}))
+                            produits_par_id = {p['id']: p for p in self.produits}
+                            for pid, quantite in self.glob_stats.items():
+                                if quantite > 0:
+                                    produit = produits_par_id.get(pid, {
+                                        'nom': f"Produit retiré ({pid})",
+                                        'prix': 0.0
+                                    })
+                                    self.historique_ventes.append({
+                                        'id': pid,
+                                        'nom': produit['nom'],
+                                        'prix': produit['prix'],
+                                        'quantite': quantite
+                                    })
+                except (OSError, ValueError, TypeError, KeyError) as e:
+                    print(f"Erreur lors de la restauration de la session : {e}")
+            #for produit in self.produits:
+            #    self.glob_stats.setdefault(produit['id'], 0)
+            for article in self._articles_vendables():
+                self.glob_stats.setdefault(article['id'], 0)
+                self.cur_stats.setdefault(article['id'], 0)
+    
+    def changer_categorie_active(self, cat_id):
+        self.categorie_active = cat_id
+        self.create_interface()
 
     def _articles_pour_buvette(self):
-        """Prépare uniquement les articles buvette/restauration pour l'écran web."""
+        """Prépare les articles dont la catégorie a l'option 'envoyer_web' cochée."""
+        cats_web = {c["id"]: c["nom"] for c in self.categories if c.get("envoyer_web", False)}
         liste = []
         for a in self._articles_vendables():
-            if not self._est_article_buvette(a["nom"]):
+            if a["categorie"] not in cats_web:
                 continue
             restant = self._stock_restant(a["id"])
             liste.append({
                 "id": a["id"],
                 "nom": a["nom"],
+                "categorie": cats_web[a["categorie"]],
                 "epuise_auto": (restant is not None and restant <= 0)
             })
         return liste
 
-
+    
+    
     def _articles_vendables(self):
-        """Retourne la liste plate des articles réels avec leur stock initial éventuel."""
+        """Retourne la liste plate des articles réels avec leur catégorie et stock."""
+        cat_defaut = self.categories[0]["id"] if self.categories else "cat_buvette"
         liste = []
         for p in self.produits:
+            cat_id = p.get("categorie", cat_defaut)
             if p.get("variantes"):
                 for v in p["variantes"]:
                     liste.append({
                         "id": v["id"],
                         "nom": f"{p['nom']} - {v['nom']}",
                         "prix": p["prix"],
+                        "categorie": cat_id,
                         "stock": v.get("stock")
                     })
             else:
@@ -241,10 +268,11 @@ class LotoUniversel(BoxLayout):
                     "id": p["id"],
                     "nom": p["nom"],
                     "prix": p["prix"],
+                    "categorie": cat_id,
                     "stock": p.get("stock")
                 })
         return liste
-
+    
     def _stock_restant(self, pid):
         """Retourne le stock disponible (int) ou None si stock illimité."""
         for a in self._articles_vendables():
@@ -253,8 +281,8 @@ class LotoUniversel(BoxLayout):
                     return None
                 return max(0, a["stock"] - self.glob_stats.get(pid, 0) - self.cur_stats.get(pid, 0))
         return None
-
     
+        
     def ouvrir_choix_variantes(self, groupe):
         """Ouvre une popup permettant de sélectionner la quantité par variante d'un groupe."""
         contenu = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(12))
@@ -265,7 +293,7 @@ class LotoUniversel(BoxLayout):
         labels_qte = {}
         labels_nom = {}
         boutons_plus = {}
-
+    
         def texte_variante(v):
             vid = v["id"]
             restant = self._stock_restant(vid)
@@ -274,7 +302,7 @@ class LotoUniversel(BoxLayout):
             if restant is not None:
                 return f"{v['nom']} (Reste: {restant})"
             return v['nom']
-        
+            
         def maj_variante(vid, delta):
             if delta > 0:
                 if est_produit_epuise(vid):
@@ -300,7 +328,7 @@ class LotoUniversel(BoxLayout):
                     for a in self._articles_vendables()
                 )
                 self.lbl_payer.text = f"À PAYER : {self.cur_prix_vente:.2f} €"
-
+    
         for v in groupe["variantes"]:
             vid = v["id"]
             restant = self._stock_restant(vid)
@@ -313,7 +341,7 @@ class LotoUniversel(BoxLayout):
             )
             labels_nom[vid] = lbl_n
             row.add_widget(lbl_n)
-
+    
             btn_m = Button(text="-", size_hint_x=0.18, font_size='24sp', bold=True, background_color=(1, 0, 0, 1))
             btn_m.bind(on_press=lambda _x, i=vid: maj_variante(i, -1))
 
@@ -332,7 +360,7 @@ class LotoUniversel(BoxLayout):
             row.add_widget(lbl)
             row.add_widget(btn_p)
             liste_box.add_widget(row)
-
+    
         scroll.add_widget(liste_box)
         contenu.add_widget(scroll)
 
@@ -345,7 +373,7 @@ class LotoUniversel(BoxLayout):
         )
         btn_ok.bind(on_press=lambda _b: (popup.dismiss(), self.create_interface()))
         popup.open()
-
+    
     def imprimer_qr_buvette(self, instance):
         from buvette_server import obtenir_ip_locale
         ip = obtenir_ip_locale()
@@ -364,7 +392,7 @@ class LotoUniversel(BoxLayout):
         contenu.add_widget(QRCodeWidget(url=url, size_hint=(1, 1)))
         lbl_info = Label(text=url, size_hint_y=None, height=dp(40), halign='center')
         contenu.add_widget(lbl_info)
-
+    
         # Barre de boutons en bas : Imprimer + Fermer
         barre_actions = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(48), spacing=dp(10))
         btn_imprimer = Button(
@@ -373,7 +401,7 @@ class LotoUniversel(BoxLayout):
             background_color=(0.1, 0.6, 0.25, 1)
         )
         btn_fermer = Button(text="FERMER")
-
+    
         def lancer_impression_qr(_btn):
             if platform == 'android' and self.mac_imprimante != "XX:XX:XX:XX:XX:XX":
                 imprimer_qrcode_async(self.mac_imprimante, url)
@@ -385,11 +413,11 @@ class LotoUniversel(BoxLayout):
         barre_actions.add_widget(btn_imprimer)
         barre_actions.add_widget(btn_fermer)
         contenu.add_widget(barre_actions)
-
+    
         popup = Popup(title="Scanner pour ouvrir la buvette", content=contenu, size_hint=(0.9, 0.75))
         btn_fermer.bind(on_press=popup.dismiss)
         popup.open()
-
+    
     def reimprimer_dernier_ticket(self, instance):
         if not self.derniere_impression:
             self.afficher_message("Réimpression", "Aucune vente enregistrée depuis l'ouverture.")
@@ -413,7 +441,7 @@ class LotoUniversel(BoxLayout):
                 articles=info['articles_buvette'],
                 total=info['total_buvette']
             )
-
+    
         self.afficher_message("Réimpression", "Le dernier ticket a été renvoyé à l'imprimante.")
 
     def create_interface(self):
@@ -421,15 +449,15 @@ class LotoUniversel(BoxLayout):
         
         # Header global
         header = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(50),
-                           spacing=dp(10))
+                            spacing=dp(10))
         btn_produits = Button(text="", size_hint=(None, None), size=(dp(48), dp(48)),
-                              background_color=(0.2, 0.35, 0.65, 1))
+                                background_color=(0.2, 0.35, 0.65, 1))
         with btn_produits.canvas.after:
             Color(1, 1, 1, 1)
             contour_crayon = Line(points=[], width=dp(1.8))
             trait_crayon = Line(points=[], width=dp(1.2))
             cap_crayon = Line(points=[], width=dp(1.2))
-
+    
         def dessiner_crayon(bouton, _valeur):
             cx, cy = bouton.center
             echelle = min(bouton.size) * 0.85
@@ -448,7 +476,7 @@ class LotoUniversel(BoxLayout):
             )
             trait_crayon.points = point(-0.11, 0) + point(0.25, 0)
             cap_crayon.points = point(0.25, -0.10) + point(0.25, 0.10)
-
+    
         btn_produits.bind(pos=dessiner_crayon, size=dessiner_crayon)
         dessiner_crayon(btn_produits, None)
         btn_produits.bind(on_press=self.ouvrir_editeur_produits)
@@ -496,7 +524,7 @@ class LotoUniversel(BoxLayout):
                 cx + w * 0.18, cy - h * 0.28,
                 cx + w * 0.18, cy - h * 0.04
             ]
-
+    
         btn_reimprimer.bind(pos=dessiner_imprimante, size=dessiner_imprimante)
         dessiner_imprimante(btn_reimprimer, None)
         btn_reimprimer.bind(on_press=self.reimprimer_dernier_ticket)
@@ -505,12 +533,58 @@ class LotoUniversel(BoxLayout):
 
         self.add_widget(header)
 
+        # --- BARRE D'ONGLETS PAR CATÉGORIE ---
+        scroll_tabs = ScrollView(size_hint_y=None, height=dp(44), do_scroll_x=True, do_scroll_y=False)
+        barre_tabs = BoxLayout(orientation='horizontal', size_hint_x=None, height=dp(44), spacing=dp(6))
+        barre_tabs.bind(minimum_width=barre_tabs.setter('width'))
+
+        # Si la catégorie active a été supprimée dans l'éditeur, on revient sur "Tout"
+        ids_cats_valides = {c['id'] for c in self.categories}
+        if self.categorie_active is not None and self.categorie_active not in ids_cats_valides:
+            self.categorie_active = None
+
+        # Onglet "TOUT"
+        est_tout = (self.categorie_active is None)
+        btn_tout = Button(
+            text="TOUT",
+            size_hint_x=None,
+            width=dp(95),
+            bold=True,
+            font_size='15sp',
+            background_color=(0.15, 0.55, 0.85, 1) if est_tout else (0.28, 0.28, 0.34, 1)
+        )
+        btn_tout.bind(on_press=lambda _x: self.changer_categorie_active(None))
+        barre_tabs.add_widget(btn_tout)
+
+        # Un onglet par catégorie configurée
+        for cat in self.categories:
+            cid = cat['id']
+            est_active = (self.categorie_active == cid)
+            btn_cat = Button(
+                text=cat['nom'].upper(),
+                size_hint_x=None,
+                width=max(dp(110), dp(len(cat['nom']) * 11 + 24)),
+                bold=True,
+                font_size='15sp',
+                background_color=(0.15, 0.55, 0.85, 1) if est_active else (0.28, 0.28, 0.34, 1)
+            )
+            btn_cat.bind(on_press=lambda _x, c=cid: self.changer_categorie_active(c))
+            barre_tabs.add_widget(btn_cat)
+
+        scroll_tabs.add_widget(barre_tabs)
+        self.add_widget(scroll_tabs)
+
+    
         # Zone de défilement pour les produits (si la liste est longue)
         scroll = ScrollView(size_hint=(1, 1))
         layout_produits = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(5))
         layout_produits.bind(minimum_height=layout_produits.setter('height'))
 
+        cat_defaut = self.categories[0]["id"] if self.categories else "cat_buvette"
+
         for p in self.produits:
+            if self.categorie_active is not None and p.get("categorie", cat_defaut) != self.categorie_active:
+                continue
             row = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(65), spacing=dp(10))
 
             if p.get("variantes"):
@@ -531,7 +605,7 @@ class LotoUniversel(BoxLayout):
                     text=txt_prod, size_hint_x=0.4, font_size='18sp', bold=True, halign='center',
                     color=(1, 0.35, 0.35, 1) if toutes_epuisees else (1, 1, 1, 1)
                 ))
-
+    
                 # Affiche la quantité totale sélectionnée pour ce groupe dans la commande en cours
                 row.add_widget(Label(
                     text=str(qte_groupe_cur), size_hint_x=0.2, font_size='24sp', bold=True
@@ -561,7 +635,7 @@ class LotoUniversel(BoxLayout):
                     text=txt_prod, size_hint_x=0.4, font_size='18sp', bold=True, halign='center',
                     color=(1, 0.35, 0.35, 1) if epuise else (1, 1, 1, 1)
                 ))
-
+    
                 btn_m = Button(text="-", size_hint_x=0.2, font_size='25sp', bold=True, background_color=(1.0, 0.0, 0.0, 1))
                 btn_m.bind(on_press=lambda x, pid=p['id']: self.modifier_quantite(pid, -1))
 
@@ -584,11 +658,11 @@ class LotoUniversel(BoxLayout):
         
         scroll.add_widget(layout_produits)
         self.add_widget(scroll)
-
+    
         # Affichage Prix Vente en cours
         self.lbl_payer = Label(text=f"À PAYER : {self.cur_prix_vente:.2f} €",
-                              font_size='38sp', bold=True,
-                              size_hint_y=None, height=dp(90), color=(0.2, 0.6, 1, 1))
+                                font_size='38sp', bold=True,
+                                size_hint_y=None, height=dp(90), color=(0.2, 0.6, 1, 1))
         self.add_widget(self.lbl_payer)
 
         # Boutons de validation par mode de paiement
@@ -608,16 +682,90 @@ class LotoUniversel(BoxLayout):
         actions_paiement.add_widget(btn_especes)
         actions_paiement.add_widget(btn_carte)
         self.add_widget(actions_paiement)
-
+    
     def ouvrir_editeur_produits(self, instance):
-        contenu = BoxLayout(orientation='vertical', spacing=dp(8), padding=dp(10))
+        contenu = BoxLayout(orientation='vertical', spacing=dp(6), padding=dp(8))
         scroll = ScrollView()
-        lignes = GridLayout(cols=1, spacing=dp(5), size_hint_y=None)
-        lignes.bind(minimum_height=lignes.setter('height'))
-        champs = []
+        zone_globale = GridLayout(cols=1, spacing=dp(6), size_hint_y=None)
+        zone_globale.bind(minimum_height=zone_globale.setter('height'))
+
+        champs_cats = []
+        champs_prods = []
+
+        # --- SECTION 1 : CATÉGORIES ---
+        entete_cat = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(30))
+        entete_cat.add_widget(Label(text="CATÉGORIES", bold=True, size_hint_x=0.43, color=(1, 0.8, 0.2, 1)))
+        entete_cat.add_widget(Label(text="Impr.", font_size='12sp', size_hint_x=0.14))
+        entete_cat.add_widget(Label(text="N°", font_size='12sp', size_hint_x=0.14))
+        entete_cat.add_widget(Label(text="Web", font_size='12sp', size_hint_x=0.14))
+        entete_cat.add_widget(Label(text="", size_hint_x=0.15))
+        zone_globale.add_widget(entete_cat)
+
+        box_cats = GridLayout(cols=1, spacing=dp(4), size_hint_y=None)
+        box_cats.bind(minimum_height=box_cats.setter('height'))
+
+        def noms_categories_actuels():
+            return [c['nom'].text.strip() or f"Catégorie {i+1}" for i, c in enumerate(champs_cats)]
+
+        def rafraichir_spinners_produits(*_args):
+            noms = noms_categories_actuels()
+            for ep in champs_prods:
+                ep['spinner'].values = noms
+                if ep['spinner'].text not in noms and noms:
+                    ep['spinner'].text = noms[0]
+
+        def ajouter_ligne_categorie(cat):
+            ligne = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(42), spacing=dp(4))
+            inp_nom = TextInput(text=cat['nom'], hint_text="Nom catégorie", multiline=False, size_hint_x=0.43)
+            inp_nom.bind(text=rafraichir_spinners_produits)
+
+            chk_imp = CheckBox(active=cat.get('imprimer', True), size_hint_x=0.14)
+            chk_num = CheckBox(active=cat.get('numeroter', True), size_hint_x=0.14)
+            chk_web = CheckBox(active=cat.get('envoyer_web', True), size_hint_x=0.14)
+            btn_sup = Button(text="X", size_hint_x=0.15, background_color=(0.8, 0.2, 0.2, 1))
+
+            entree_c = {
+                'id': cat['id'], 'nom': inp_nom,
+                'imprimer': chk_imp, 'numeroter': chk_num, 'envoyer_web': chk_web,
+                'ligne': ligne
+            }
+
+            def supprimer_cat(_btn):
+                if len(champs_cats) <= 1:
+                    return
+                box_cats.remove_widget(ligne)
+                champs_cats.remove(entree_c)
+                rafraichir_spinners_produits()
+
+            btn_sup.bind(on_press=supprimer_cat)
+            ligne.add_widget(inp_nom)
+            ligne.add_widget(chk_imp)
+            ligne.add_widget(chk_num)
+            ligne.add_widget(chk_web)
+            ligne.add_widget(btn_sup)
+            box_cats.add_widget(ligne)
+            champs_cats.append(entree_c)
+
+        for c in self.categories:
+            ajouter_ligne_categorie(c)
+
+        zone_globale.add_widget(box_cats)
+        btn_add_cat = Button(text="+ AJOUTER UNE CATÉGORIE", size_hint_y=None, height=dp(38), background_color=(0.3, 0.4, 0.6, 1))
+        btn_add_cat.bind(on_press=lambda _b: (
+            ajouter_ligne_categorie({
+                'id': f"cat_{len(champs_cats)+1}_{int(datetime.now().timestamp())}",
+                'nom': 'Nouvelle', 'imprimer': True, 'numeroter': False, 'envoyer_web': False
+            }),
+            rafraichir_spinners_produits()
+        ))
+        zone_globale.add_widget(btn_add_cat)
+
+        # --- SECTION 2 : PRODUITS ---
+        zone_globale.add_widget(Label(text="PRODUITS", bold=True, size_hint_y=None, height=dp(32), color=(0.4, 0.85, 1, 1)))
+        box_prods = GridLayout(cols=1, spacing=dp(5), size_hint_y=None)
+        box_prods.bind(minimum_height=box_prods.setter('height'))
 
         def extraire_nom_et_stock(texte):
-            """Extrait ('Coca', 48) depuis 'Coca (48)' ou ('Coca', None) depuis 'Coca'."""
             texte = texte.strip()
             if texte.endswith(")") and "(" in texte:
                 partie_nom, partie_stock = texte.rsplit("(", 1)
@@ -625,57 +773,52 @@ class LotoUniversel(BoxLayout):
                 if contenu_par.isdigit():
                     return partie_nom.strip(), int(contenu_par)
             return texte, None
-        
-        def ajouter_ligne(produit):
-            ligne = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(48), spacing=dp(5))
-            nom_affiche = produit['nom']
+
+        id_vers_nom_init = {c['id']: c['nom'] for c in self.categories}
+        nom_defaut_init = self.categories[0]['nom'] if self.categories else "Buvette"
+
+        def ajouter_ligne_produit(produit):
+            ligne = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(46), spacing=dp(4))
             if produit.get('variantes'):
-                morceaux = []
-                for v in produit['variantes']:
-                    s_txt = f" ({v['stock']})" if v.get('stock') is not None else ""
-                    morceaux.append(f"{v['nom']}{s_txt}")
+                morceaux = [f"{v['nom']} ({v['stock']})" if v.get('stock') is not None else v['nom'] for v in produit['variantes']]
                 nom_affiche = f"{produit['nom']} : " + ", ".join(morceaux)
             else:
                 s_txt = f" ({produit['stock']})" if produit.get('stock') is not None else ""
                 nom_affiche = f"{produit['nom']}{s_txt}"
 
-            nom = TextInput(text=nom_affiche, hint_text="Nom (ou Groupe : Var1, Var2)", multiline=False, size_hint_x=0.58)
-            prix = TextInput(text=str(produit['prix']), hint_text="Prix", multiline=False,
-                             input_filter='float', size_hint_x=0.25)
-            bouton_supprimer = Button(text="X", size_hint_x=0.17,
-                                      background_color=(0.8, 0.2, 0.2, 1))
+            nom = TextInput(text=nom_affiche, hint_text="Nom (ou Groupe : Var1, Var2)", multiline=False, size_hint_x=0.42)
+            prix = TextInput(text=str(produit['prix']), hint_text="Prix", multiline=False, input_filter='float', size_hint_x=0.18)
+
+            nom_cat_prod = id_vers_nom_init.get(produit.get('categorie'), nom_defaut_init)
+            spinner_cat = Spinner(text=nom_cat_prod, values=noms_categories_actuels(), size_hint_x=0.27, font_size='13sp')
+
+            btn_sup = Button(text="X", size_hint_x=0.13, background_color=(0.8, 0.2, 0.2, 1))
             entree = {
                 'id': produit['id'],
                 'variantes_existantes': {v['nom'].lower(): v['id'] for v in produit.get('variantes', [])},
-                'nom': nom,
-                'prix': prix,
-                'ligne': ligne
+                'nom': nom, 'prix': prix, 'spinner': spinner_cat, 'ligne': ligne
             }
-            bouton_supprimer.bind(on_press=lambda _btn, e=entree: supprimer_ligne(e))
+            btn_sup.bind(on_press=lambda _b, e=entree: (box_prods.remove_widget(e['ligne']), champs_prods.remove(e)))
             ligne.add_widget(nom)
             ligne.add_widget(prix)
-            ligne.add_widget(bouton_supprimer)
-            lignes.add_widget(ligne)
-            champs.append(entree)
-
-
-        def supprimer_ligne(entree):
-            lignes.remove_widget(entree['ligne'])
-            champs.remove(entree)
+            ligne.add_widget(spinner_cat)
+            ligne.add_widget(btn_sup)
+            box_prods.add_widget(ligne)
+            champs_prods.append(entree)
 
         for produit in self.produits:
-            ajouter_ligne(produit)
+            ajouter_ligne_produit(produit)
 
-        scroll.add_widget(lignes)
+        zone_globale.add_widget(box_prods)
+        scroll.add_widget(zone_globale)
         contenu.add_widget(scroll)
 
-        btn_ajouter = Button(text="AJOUTER UN PRODUIT", size_hint_y=None, height=dp(45))
+        btn_ajouter = Button(text="+ AJOUTER UN PRODUIT", size_hint_y=None, height=dp(42))
         contenu.add_widget(btn_ajouter)
-        # --- SÉLECTEUR D'IMPRIMANTE BLUETOOTH ---
-        appareils_bt = lister_imprimantes_appairees()  # {nom: mac}
-        options_bt = ["Aucune imprimante"] + [f"{nom} ({mac})" for nom, mac in appareils_bt.items()]
 
-        # Pré-sélection de l'imprimante déjà enregistrée si présente
+        # --- SÉLECTEUR IMPRIMANTE BLUETOOTH (identique à ton code) ---
+        appareils_bt = lister_imprimantes_appairees()
+        options_bt = ["Aucune imprimante"] + [f"{nom} ({mac})" for nom, mac in appareils_bt.items()]
         texte_actuel = "Aucune imprimante"
         for nom, mac in appareils_bt.items():
             if mac == self.mac_imprimante:
@@ -685,54 +828,63 @@ class LotoUniversel(BoxLayout):
             texte_actuel = f"Enregistrée ({self.mac_imprimante})"
             options_bt.append(texte_actuel)
 
-        ligne_imprimante = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(48), spacing=dp(5))
+        ligne_imprimante = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(44), spacing=dp(5))
         ligne_imprimante.add_widget(Label(text="Imprimante :", size_hint_x=0.32, bold=True))
-        spinner_imprimante = Spinner(
-            text=texte_actuel,
-            values=options_bt,
-            size_hint_x=0.68
-        )
+        spinner_imprimante = Spinner(text=texte_actuel, values=options_bt, size_hint_x=0.68)
         ligne_imprimante.add_widget(spinner_imprimante)
         contenu.add_widget(ligne_imprimante)
 
-        actions = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(50), spacing=dp(8))
+        actions = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(48), spacing=dp(8))
         btn_annuler = Button(text="ANNULER")
         btn_enregistrer = Button(text="ENREGISTRER", background_color=(0.1, 0.7, 0.2, 1))
         actions.add_widget(btn_annuler)
         actions.add_widget(btn_enregistrer)
         contenu.add_widget(actions)
 
-        popup = Popup(title="Modifier les produits", content=contenu,
-                      size_hint=(0.95, 0.9), auto_dismiss=False)
+        popup = Popup(title="Configuration Catégories & Produits", content=contenu, size_hint=(0.96, 0.92), auto_dismiss=False)
 
         def ajouter_nouveau_produit(_btn):
-            ids = ({entree['id'] for entree in champs}
-                   | set(self.glob_stats)
-                   | {ligne['id'] for ligne in self.historique_ventes})
+            ids = ({e['id'] for e in champs_prods} | set(self.glob_stats) | {l['id'] for l in self.historique_ventes})
             numero = 1
             while f"item{numero}" in ids:
                 numero += 1
-            ajouter_ligne({'id': f"item{numero}", 'nom': '', 'prix': 0.0})
+            ajouter_ligne_produit({'id': f"item{numero}", 'nom': '', 'prix': 0.0, 'categorie': champs_cats[0]['id']})
 
         def enregistrer(_btn):
-            nouveaux_produits = []
             try:
-                for entree in champs:
+                nouvelles_cats = []
+                nom_vers_id_cat = {}
+                for ec in champs_cats:
+                    nom_c = ec['nom'].text.strip()
+                    if not nom_c:
+                        raise ValueError("Chaque catégorie doit avoir un nom.")
+                    if nom_c in nom_vers_id_cat:
+                        raise ValueError(f"Nom de catégorie en double : {nom_c}")
+                    nom_vers_id_cat[nom_c] = ec['id']
+                    nouvelles_cats.append({
+                        'id': ec['id'],
+                        'nom': nom_c,
+                        'imprimer': bool(ec['imprimer'].active),
+                        'numeroter': bool(ec['numeroter'].active),
+                        'envoyer_web': bool(ec['envoyer_web'].active)
+                    })
+
+                nouveaux_produits = []
+                for entree in champs_prods:
                     texte_brut = entree['nom'].text.strip()
                     prix_texte = entree['prix'].text.strip().replace(',', '.')
                     if not texte_brut:
                         raise ValueError("Chaque produit doit avoir un nom.")
                     prix = float(prix_texte)
                     if not math.isfinite(prix) or prix < 0:
-                        raise ValueError("Les prix doivent être des nombres positifs ou nuls.")
-
+                        raise ValueError("Les prix doivent être positifs ou nuls.")
+                    cat_id = nom_vers_id_cat.get(entree['spinner'].text, nouvelles_cats[0]['id'])
                     if ":" in texte_brut:
                         nom_groupe, liste_var_txt = texte_brut.split(":", 1)
                         nom_groupe = nom_groupe.strip()
                         items_vars = [v.strip() for v in liste_var_txt.split(",") if v.strip()]
                         if not nom_groupe or not items_vars:
                             raise ValueError("Format groupe invalide. Exemple : Soda : Coca (48), Orangina (24)")
-
                         variantes = []
                         for idx_v, item_v in enumerate(items_vars, start=1):
                             nv, stock_v = extraire_nom_et_stock(item_v)
@@ -741,52 +893,26 @@ class LotoUniversel(BoxLayout):
                             if stock_v is not None:
                                 var_dict['stock'] = stock_v
                             variantes.append(var_dict)
-
-                        nouveaux_produits.append({
-                            'id': entree['id'],
-                            'nom': nom_groupe,
-                            'prix': prix,
-                            'variantes': variantes
-                        })
+                        nouveaux_produits.append({'id': entree['id'], 'nom': nom_groupe, 'prix': prix, 'categorie': cat_id, 'variantes': variantes})
                     else:
                         nom_seul, stock_p = extraire_nom_et_stock(texte_brut)
-                        prod_dict = {'id': entree['id'], 'nom': nom_seul, 'prix': prix}
+                        prod_dict = {'id': entree['id'], 'nom': nom_seul, 'prix': prix, 'categorie': cat_id}
                         if stock_p is not None:
                             prod_dict['stock'] = stock_p
                         nouveaux_produits.append(prod_dict)
-
                 if not nouveaux_produits:
                     raise ValueError("La liste doit contenir au moins un produit.")
-
-                nouveaux_ids = {p['id'] for p in nouveaux_produits}
-                produits_supprimes_avec_vente = [
-                    p['nom'] for p in self.produits
-                    if p['id'] not in nouveaux_ids and self.cur_stats.get(p['id'], 0) > 0
-                ]
-                if produits_supprimes_avec_vente:
-                    raise ValueError(
-                        "Terminez ou annulez les quantités en cours avant de supprimer : "
-                        + ", ".join(produits_supprimes_avec_vente)
-                    )
-
                 self.sauvegarder_session_txt()
-                self.sauvegarder_config_json(nouveaux_produits)
-                synchroniser_produits_buvette(self._articles_pour_buvette())
-
-                # Extraction de l'adresse MAC sélectionnée dans le Spinner
+                self.sauvegarder_config_json(nouvelles_cats, nouveaux_produits)
                 choix_bt = spinner_imprimante.text
-                if "(" in choix_bt and choix_bt.endswith(")"):
-                    nouvelle_mac = choix_bt.split("(")[-1][:-1]
-                else:
-                    nouvelle_mac = "XX:XX:XX:XX:XX:XX"
-
+                nouvelle_mac = choix_bt.split("(")[-1][:-1] if ("(" in choix_bt and choix_bt.endswith(")")) else "XX:XX:XX:XX:XX:XX"
                 self.mac_imprimante = nouvelle_mac
                 self.sauvegarder_mac_imprimante(nouvelle_mac)
             except (OSError, ValueError, TypeError) as e:
                 self.afficher_message("Enregistrement impossible", str(e))
                 return
-
             anciennes_quantites = self.cur_stats
+            self.categories = nouvelles_cats
             self.produits = nouveaux_produits
             articles = self._articles_vendables()
             self.cur_stats = {a['id']: anciennes_quantites.get(a['id'], 0) for a in articles}
@@ -796,26 +922,25 @@ class LotoUniversel(BoxLayout):
             synchroniser_produits_buvette(self._articles_pour_buvette())
             popup.dismiss()
             self.create_interface()
-
         btn_ajouter.bind(on_press=ajouter_nouveau_produit)
         btn_annuler.bind(on_press=lambda _btn: popup.dismiss())
         btn_enregistrer.bind(on_press=enregistrer)
         popup.open()
 
-    def sauvegarder_config_json(self, produits):
+    def sauvegarder_config_json(self, categories, produits):
         chemin_temporaire = self.path_json + ".tmp"
         try:
             with open(chemin_temporaire, 'w', encoding='utf-8') as f:
-                json.dump(produits, f, ensure_ascii=False, indent=4)
+                json.dump({"categories": categories, "produits": produits}, f, ensure_ascii=False, indent=4)
             os.replace(chemin_temporaire, self.path_json)
         except Exception:
             if os.path.exists(chemin_temporaire):
                 try:
                     os.remove(chemin_temporaire)
-                except OSError as e:
-                    print(f"Erreur de nettoyage du fichier temporaire : {e}")
+                except OSError:
+                    pass
             raise
-
+    
     def sauvegarder_session_txt(self):
         chemin_temporaire = self.path_txt + ".tmp"
         try:
@@ -837,7 +962,7 @@ class LotoUniversel(BoxLayout):
                 except OSError as e:
                     print(f"Erreur de nettoyage du fichier temporaire : {e}")
             raise
-
+    
     def afficher_message(self, titre, message):
         contenu = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(10))
         contenu.add_widget(Label(text=message))
@@ -862,10 +987,9 @@ class LotoUniversel(BoxLayout):
                 for a in self._articles_vendables()
             )
             self.create_interface()
-
-
+    
+    
     def valider_vente(self, instance, mode_paiement):
-        # On vérifie si on a au moins un produit à vendre (évite les tickets vides)
         if not any(q > 0 for q in self.cur_stats.values()):
             return
 
@@ -877,12 +1001,10 @@ class LotoUniversel(BoxLayout):
             raise ValueError(f"Mode de paiement inconnu : {mode_paiement}")
 
         articles_tous = []
-        articles_buvette = []
-        articles_loto = []
-        total_loto = 0.0
+        panier_par_cat = {}  # {cat_id: {"articles": [...], "total": 0.0}}
         total_vente = self.cur_prix_vente
+        cats_map = {c["id"]: c for c in self.categories}
 
-        # On transfère les compteurs temporaires vers les compteurs globaux
         for p in self._articles_vendables():
             p_id = p['id']
             quantite = self.cur_stats.get(p_id, 0)
@@ -891,23 +1013,25 @@ class LotoUniversel(BoxLayout):
                 libelle = f"{quantite}x {p['nom']}"
                 articles_tous.append(libelle)
 
-                if self._est_article_buvette(p['nom']):
-                    articles_buvette.append(libelle)
-                else:
-                    articles_loto.append(libelle)
-                    total_loto += quantite * p['prix']
+                cat_id = p['categorie']
+                nom_cat = cats_map.get(cat_id, {}).get("nom", "Autre")
+                groupe_cat = panier_par_cat.setdefault(cat_id, {"articles": [], "total": 0.0})
+                groupe_cat["articles"].append(libelle)
+                groupe_cat["total"] += quantite * p['prix']
 
                 ligne_existante = next((
                     ligne for ligne in self.historique_ventes
                     if ligne['id'] == p_id and ligne['nom'] == p['nom']
-                    and ligne['prix'] == p['prix']
+                    and ligne['prix'] == p['prix'] and ligne.get('categorie', nom_cat) == nom_cat
                 ), None)
                 if ligne_existante:
                     ligne_existante['quantite'] += quantite
+                    ligne_existante['categorie'] = nom_cat
                 else:
                     self.historique_ventes.append({
                         'id': p_id,
                         'nom': p['nom'],
+                        'categorie': nom_cat,
                         'prix': p['prix'],
                         'quantite': quantite
                     })
@@ -915,33 +1039,44 @@ class LotoUniversel(BoxLayout):
 
         heure_vente = datetime.now().strftime("%H:%M:%S")
         imprimante_ok = (platform == 'android' and self.mac_imprimante != "XX:XX:XX:XX:XX:XX")
+        cats_map = {c["id"]: c for c in self.categories}
 
-        # 1. Si achat de cartons/plaques : ticket stand cartons uniquement (pas d'envoi web)
-        if articles_loto and imprimante_ok:
-            imprimer_ticket_loto_async(
-                adresse_mac=self.mac_imprimante,
-                articles=articles_loto,
-                total=total_loto
-            )
+        a_utilise_numero = False
+        tickets_a_reimprimer = []
 
-        # 2. Si achat buvette/restauration : envoi écran web + ticket numéroté
-        if articles_buvette:
-            ajouter_commande_buvette(
-                numero=self.numero_commande,
-                articles=articles_buvette,
-                heure=heure_vente[:5]
-            )
-            if imprimante_ok:
-                imprimer_ticket_async(
-                    adresse_mac=self.mac_imprimante,
-                    numero_cmd=self.numero_commande,
-                    articles=articles_buvette,
-                    total=total_vente - total_loto
+        for cat_id, contenu_cat in panier_par_cat.items():
+            cat_info = cats_map.get(cat_id, {"nom": "Commande", "imprimer": True, "numeroter": True, "envoyer_web": True})
+            besoin_num = cat_info.get("numeroter", False) or cat_info.get("envoyer_web", False)
+            num_attribue = self.numero_commande if besoin_num else None
+
+            if besoin_num:
+                a_utilise_numero = True
+
+            if cat_info.get("envoyer_web", False):
+                ajouter_commande_buvette(
+                    numero=num_attribue,
+                    articles=contenu_cat["articles"],
+                    heure=heure_vente[:5],
+                    categorie=cat_info["nom"]
                 )
-            num_journal = self.numero_commande
+
+            if cat_info.get("imprimer", False):
+                ticket_data = {
+                    "nom_categorie": cat_info["nom"],
+                    "articles": list(contenu_cat["articles"]),
+                    "total": contenu_cat["total"],
+                    "numero_cmd": num_attribue if cat_info.get("numeroter", False) else None
+                }
+                tickets_a_reimprimer.append(ticket_data)
+                if imprimante_ok:
+                    imprimer_ticket_categorie_async(
+                        adresse_mac=self.mac_imprimante,
+                        **ticket_data
+                    )
+
+        num_journal = self.numero_commande if a_utilise_numero else 0
+        if a_utilise_numero:
             self.numero_commande += 1
-        else:
-            num_journal = 0
 
         self.journal_commandes.append({
             'numero': num_journal,
@@ -951,30 +1086,33 @@ class LotoUniversel(BoxLayout):
             'total': total_vente
         })
 
-        # Mémorisation pour réimpression éventuelle
-        self.derniere_impression = {
-            'articles_loto': list(articles_loto),
-            'total_loto': total_loto,
-            'articles_buvette': list(articles_buvette),
-            'numero_buvette': num_journal,
-            'total_buvette': total_vente - total_loto
-        }
-        # Incrémentation du numéro pour le prochain client
-        self.numero_commande += 1
-
+        self.derniere_impression = tickets_a_reimprimer
         self.grand_total_argent += total_vente
         self.cur_prix_vente = 0.0
 
-        # On sauvegarde les changements (incluant le nouveau numero_commande)
         self.sauvegarde_fichiers()
-
         synchroniser_produits_buvette(self._articles_pour_buvette())
-
-        # On rafraîchit l'affichage
         self.create_interface()
 
+    def reimprimer_dernier_ticket(self, instance):
+        if not self.derniere_impression:
+            self.afficher_message("Réimpression", "Aucun ticket imprimable sur la dernière vente.")
+            return
+
+        if platform != 'android' or self.mac_imprimante == "XX:XX:XX:XX:XX:XX":
+            self.afficher_message("Réimpression", "Aucune imprimante Bluetooth configurée.")
+            return
+
+        for ticket in self.derniere_impression:
+            imprimer_ticket_categorie_async(
+                adresse_mac=self.mac_imprimante,
+                **ticket
+            )
+        self.afficher_message("Réimpression", "Le dernier ticket a été renvoyé à l'imprimante.")
+
+
     def sauvegarde_fichiers(self):
-        # 1. Sauvegarde TXT (Format JSON pour être plus robuste)
+        # 1. Sauvegarde TXT (Format JSON)
         try:
             self.sauvegarder_session_txt()
         except OSError as e:
@@ -985,19 +1123,21 @@ class LotoUniversel(BoxLayout):
             wb = xlsxwriter.Workbook(self.path_xlsx)
             fmt_header = wb.add_format({'bold': True, 'align': 'center', 'valign': 'vcenter', 'bg_color': '#EFEFEF', 'border': 1})
             fmt_money = wb.add_format({'num_format': '#,##0.00 €'})
-            fmt_bold = wb.add_format({'bold': True, 'bg_color': '#EFEFEF', 'border': 1})
             fmt_res_money = wb.add_format({'bold': True, 'bg_color': '#D3D3D3', 'num_format': '#,##0.00 €'})
             fmt_res = wb.add_format({'bold': True, 'bg_color': '#D3D3D3'})
+            fmt_cat_tot = wb.add_format({'bold': True, 'bg_color': '#E8F1FA'})
+            fmt_cat_money = wb.add_format({'bold': True, 'bg_color': '#E8F1FA', 'num_format': '#,##0.00 €'})
             fmt_center = wb.add_format({'align': 'center'})
             fmt_alerte = wb.add_format({'align': 'center', 'bold': True, 'font_color': '#9C0006', 'bg_color': '#FFC7CE'})
 
             ws = wb.add_worksheet("Ventes")
-            headers = ["PRODUIT", "QUANTITÉ VENDUE", "PRIX UNIT.", "TOTAL", "STOCK INIT.", "STOCK RESTANT"]
+            headers = ["CATÉGORIE", "PRODUIT", "QUANTITÉ VENDUE", "PRIX UNIT.", "TOTAL", "STOCK INIT.", "STOCK RESTANT"]
             for c, h in enumerate(headers):
                 ws.write(0, c, h, fmt_header)
 
-            # Dictionnaire de correspondance pour retrouver le stock initial de chaque article
             articles_map = {a['id']: a for a in self._articles_vendables()}
+            cats_map = {c['id']: c['nom'] for c in self.categories}
+            totaux_par_categorie = {}
 
             row_idx = 1
             for ligne in self.historique_ventes:
@@ -1005,52 +1145,69 @@ class LotoUniversel(BoxLayout):
                 qte_vendue = ligne['quantite']
                 article_info = articles_map.get(pid, {})
                 stock_init = article_info.get('stock')
+                montant_ligne = qte_vendue * ligne['prix']
 
-                ws.write(row_idx, 0, ligne['nom'], fmt_center)
-                ws.write(row_idx, 1, qte_vendue, fmt_center)
-                ws.write(row_idx, 2, ligne['prix'], fmt_money)
-                ws.write(row_idx, 3, qte_vendue * ligne['prix'], fmt_money)
+                # Récupère la catégorie enregistrée ou actuelle du produit
+                nom_cat = ligne.get('categorie') or cats_map.get(article_info.get('categorie'), "Autre")
+                totaux_par_categorie[nom_cat] = totaux_par_categorie.get(nom_cat, 0.0) + montant_ligne
+
+                ws.write(row_idx, 0, nom_cat, fmt_center)
+                ws.write(row_idx, 1, ligne['nom'], fmt_center)
+                ws.write(row_idx, 2, qte_vendue, fmt_center)
+                ws.write(row_idx, 3, ligne['prix'], fmt_money)
+                ws.write(row_idx, 4, montant_ligne, fmt_money)
 
                 if stock_init is not None:
                     stock_restant = max(0, stock_init - self.glob_stats.get(pid, qte_vendue))
-                    ws.write(row_idx, 4, stock_init, fmt_center)
-                    # Mise en évidence en rouge clair si le stock restant est à 0
+                    ws.write(row_idx, 5, stock_init, fmt_center)
                     style_restant = fmt_alerte if stock_restant == 0 else fmt_center
-                    ws.write(row_idx, 5, stock_restant, style_restant)
+                    ws.write(row_idx, 6, stock_restant, style_restant)
                 else:
-                    ws.write(row_idx, 4, "Illimité", fmt_center)
                     ws.write(row_idx, 5, "Illimité", fmt_center)
+                    ws.write(row_idx, 6, "Illimité", fmt_center)
 
                 row_idx += 1
 
-            # Ajout des produits ayant un stock initial défini mais 0 vente (pour un inventaire complet)
+            # Produits avec stock initial défini mais 0 vente
             ids_deja_ecrits = {ligne['id'] for ligne in self.historique_ventes}
             for a in self._articles_vendables():
                 if a['id'] not in ids_deja_ecrits and a.get('stock') is not None:
-                    ws.write(row_idx, 0, a['nom'], fmt_center)
-                    ws.write(row_idx, 1, 0, fmt_center)
-                    ws.write(row_idx, 2, a['prix'], fmt_money)
-                    ws.write(row_idx, 3, 0.0, fmt_money)
-                    ws.write(row_idx, 4, a['stock'], fmt_center)
+                    nom_cat = cats_map.get(a.get('categorie'), "Autre")
+                    totaux_par_categorie.setdefault(nom_cat, 0.0)
+                    ws.write(row_idx, 0, nom_cat, fmt_center)
+                    ws.write(row_idx, 1, a['nom'], fmt_center)
+                    ws.write(row_idx, 2, 0, fmt_center)
+                    ws.write(row_idx, 3, a['prix'], fmt_money)
+                    ws.write(row_idx, 4, 0.0, fmt_money)
                     ws.write(row_idx, 5, a['stock'], fmt_center)
+                    ws.write(row_idx, 6, a['stock'], fmt_center)
                     row_idx += 1
 
+            # --- SOUS-TOTAUX PAR CATÉGORIE ---
             row_idx += 1
-            ws.write(row_idx, 1, "TOTAL LIQUIDE", fmt_res)
-            ws.write(row_idx, 2, "", fmt_res)
-            ws.write(row_idx, 3, self.total_especes, fmt_res_money)
-            row_idx += 1
-            ws.write(row_idx, 1, "TOTAL CARTE BANCAIRE", fmt_res)
-            ws.write(row_idx, 2, "", fmt_res)
-            ws.write(row_idx, 3, self.total_carte, fmt_res_money)
-            row_idx += 1
-            ws.write(row_idx, 1, "TOTAL GÉNÉRAL", fmt_res)
-            ws.write(row_idx, 2, "", fmt_res)
-            ws.write(row_idx, 3, self.grand_total_argent, fmt_res_money)
+            for nom_cat, montant_cat in totaux_par_categorie.items():
+                ws.write(row_idx, 2, f"TOTAL {nom_cat.upper()}", fmt_cat_tot)
+                ws.write(row_idx, 3, "", fmt_cat_tot)
+                ws.write(row_idx, 4, montant_cat, fmt_cat_money)
+                row_idx += 1
 
-            # Ajustement automatique de la largeur des colonnes
-            ws.set_column(0, 0, 28)
-            ws.set_column(1, 5, 22)
+            # --- TOTAUX PAR MODE DE PAIEMENT & GÉNÉRAL ---
+            row_idx += 1
+            ws.write(row_idx, 2, "TOTAL LIQUIDE", fmt_res)
+            ws.write(row_idx, 3, "", fmt_res)
+            ws.write(row_idx, 4, self.total_especes, fmt_res_money)
+            row_idx += 1
+            ws.write(row_idx, 2, "TOTAL CARTE BANCAIRE", fmt_res)
+            ws.write(row_idx, 3, "", fmt_res)
+            ws.write(row_idx, 4, self.total_carte, fmt_res_money)
+            row_idx += 1
+            ws.write(row_idx, 2, "TOTAL GÉNÉRAL", fmt_res)
+            ws.write(row_idx, 3, "", fmt_res)
+            ws.write(row_idx, 4, self.grand_total_argent, fmt_res_money)
+
+            ws.set_column(0, 0, 20)
+            ws.set_column(1, 1, 28)
+            ws.set_column(2, 6, 20)
 
             # --- 2ème ONGLET : DÉTAIL DES COMMANDES ---
             ws_cmd = wb.add_worksheet("Détail des commandes")
@@ -1059,18 +1216,16 @@ class LotoUniversel(BoxLayout):
                 ws_cmd.write(0, c, h, fmt_header)
 
             for idx, cmd in enumerate(self.journal_commandes, start=1):
-                ws_cmd.write(idx, 0, f"#{cmd['numero']:03d}" if cmd['numero'] > 0 else "Loto", fmt_center)
+                ws_cmd.write(idx, 0, f"#{cmd['numero']:03d}" if cmd['numero'] > 0 else "Direct", fmt_center)
                 ws_cmd.write(idx, 1, cmd['heure'], fmt_center)
                 ws_cmd.write(idx, 2, cmd['articles'])
                 ws_cmd.write(idx, 3, cmd['paiement'], fmt_center)
                 ws_cmd.write(idx, 4, cmd['total'], fmt_money)
 
-            # Ligne de total en bas de l'onglet
             ligne_tot_cmd = len(self.journal_commandes) + 2
             ws_cmd.write(ligne_tot_cmd, 3, "TOTAL ENCAISSÉ", fmt_res)
             ws_cmd.write(ligne_tot_cmd, 4, self.grand_total_argent, fmt_res_money)
 
-            # Largeurs de colonnes adaptées
             ws_cmd.set_column(0, 1, 14)
             ws_cmd.set_column(2, 2, 45)
             ws_cmd.set_column(3, 4, 18)
@@ -1079,7 +1234,7 @@ class LotoUniversel(BoxLayout):
         except Exception as e:
             print(f"Erreur lors de la sauvegarde du fichier Excel : {e}")
 
-
+    
 class LotoApp(App):
     def build(self):
         self.icon = "icon.png"
@@ -1103,21 +1258,12 @@ class LotoApp(App):
             if Environment.isExternalStorageManager():
                 # Recharge la config et la session maintenant que l'accès est autorisé
                 self.racine.path_json, self.racine.path_xlsx, self.racine.path_txt = self.racine.get_all_paths()
-                self.racine.produits = self.racine.charger_config_json()
+                cfg = self.racine.charger_config_json()
+                self.racine.categories = cfg.get("categories", self.racine.default_config()["categories"])
+                self.racine.produits = cfg.get("produits", [])
                 self.racine.restaurer_session_txt()
                 synchroniser_produits_buvette(self.racine._articles_pour_buvette())
                 self.racine.create_interface()
 
 if __name__ == '__main__':
     LotoApp().run()
-    
-#class LotoApp(App):
-#    def build(self):
-#        if platform == 'android':
-#            request_permissions([
-#                Permission.READ_EXTERNAL_STORAGE, 
-#                Permission.WRITE_EXTERNAL_STORAGE,
-#                Permission.MANAGE_EXTERNAL_STORAGE
-#            ])
-#        self.icon = "icon.png"
-#        return LotoUniversel()

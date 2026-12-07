@@ -37,51 +37,61 @@ def lister_imprimantes_appairees():
         appareils[device.getName()] = device.getAddress()
     return appareils
 
-def _construire_payload_escpos(numero_cmd: int, articles: list[str], total: float) -> bytes:
-    """Génère les octets ESC/POS pour un ticket 58mm (32 caractères par ligne)."""
+def _construire_payload_categorie(nom_categorie: str, articles: list[str], total: float, numero_cmd: int | None = None) -> bytes:
+    """Génère un ticket ESC/POS générique adapté à la catégorie (avec ou sans numéro)."""
     ESC = b'\x1b'
     GS = b'\x1d'
-
-    # Encodage CP858 pour conserver le symbole € et les accents français
     enc = 'cp858'
 
     buf = bytearray()
-    buf.extend(ESC + b'@')             # Réinitialisation imprimante
-    buf.extend(ESC + b't\x13')         # Sélection table caractères CP858 (Euro)
+    buf.extend(ESC + b'@')
+    buf.extend(ESC + b't\x13')
 
-    # En-tête centré
-    buf.extend(ESC + b'a\x01')         # Alignement centre
-    buf.extend(b"BUVETTE ASSOCIATION\n")
+    # En-tête avec le nom de la catégorie
+    buf.extend(ESC + b'a\x01')
+    buf.extend(ESC + b'E\x01')
+    buf.extend(f"{nom_categorie.upper()}\n".encode(enc, errors='replace'))
     buf.extend(b"--------------------------------\n")
-    buf.extend("COMMANDE N°\n".encode(enc))
 
-    # Numéro de commande géant (Largeur x4, Hauteur x4)
-    buf.extend(GS + b'!\x33')
-    buf.extend(f"#{numero_cmd:03d}\n".encode(enc))
+    if numero_cmd is not None:
+        buf.extend(ESC + b'E\x00')
+        buf.extend("COMMANDE N°\n".encode(enc))
+        buf.extend(GS + b'!\x33')     # Numéro géant
+        buf.extend(f"#{numero_cmd:03d}\n".encode(enc))
+        buf.extend(GS + b'!\x00')
+    else:
+        buf.extend(GS + b'!\x11')     # Titre double taille sans numéro
+        buf.extend(b"BON DE RETRAIT\n")
+        buf.extend(GS + b'!\x00')
+        buf.extend(ESC + b'E\x00')
 
-    # Retour taille normale et alignement gauche
-    buf.extend(GS + b'!\x00')
     buf.extend(b"--------------------------------\n")
-    buf.extend(ESC + b'a\x00')         # Alignement gauche
+    buf.extend(ESC + b'a\x00')
+    if numero_cmd is None:
+        buf.extend(GS + b'!\x01')     # Hauteur x2 pour lecture rapide au stand
 
     for ligne in articles:
         buf.extend(f"{ligne}\n".encode(enc, errors='replace'))
 
+    buf.extend(GS + b'!\x00')
     buf.extend(b"--------------------------------\n")
-    buf.extend(ESC + b'E\x01')         # Gras activé
+    buf.extend(ESC + b'E\x01')
     buf.extend(f"TOTAL : {total:.2f} EUR\n".encode(enc))
-    buf.extend(ESC + b'E\x00')         # Gras désactivé
+    buf.extend(ESC + b'E\x00')
 
-    # Pied de page + avance papier pour découpe manuelle
     buf.extend(ESC + b'a\x01')
-    buf.extend(b"\nMerci et bon evenement !\n\n\n\n")
-
+    pied = "\nMerci et bon evenement !\n\n\n\n" if numero_cmd is not None else "\nPresentez ce ticket au stand\n\n\n\n"
+    buf.extend(pied.encode(enc))
     return bytes(buf)
 
 
-def imprimer_ticket_async(adresse_mac: str, numero_cmd: int, articles: list[str], total: float, callback_fin=None):
-    """Lance l'impression en arrière-plan pour ne pas bloquer l'UI Kivy."""
+def imprimer_ticket_categorie_async(adresse_mac: str, nom_categorie: str, articles: list[str], total: float, numero_cmd: int | None = None):
+    """Imprime un ticket de catégorie en arrière-plan."""
     def _tache():
+        if platform != 'android':
+            num_txt = f" #{numero_cmd:03d}" if numero_cmd is not None else ""
+            print(f"[SIMULATION TICKET {nom_categorie.upper()}{num_txt}] {articles} ({total:.2f} EUR)")
+            return
         with _verrou_impression:
             socket = None
             try:
@@ -90,16 +100,12 @@ def imprimer_ticket_async(adresse_mac: str, numero_cmd: int, articles: list[str]
                 socket = device.createRfcommSocketToServiceRecord(SPP_UUID)
                 socket.connect()
 
-                payload = _construire_payload_escpos(numero_cmd, articles, total)
+                payload = _construire_payload_categorie(nom_categorie, articles, total, numero_cmd)
                 out = socket.getOutputStream()
                 out.write(payload)
                 out.flush()
-
-                if callback_fin:
-                    callback_fin(True, "Ticket imprimé")
             except Exception as e:
-                if callback_fin:
-                    callback_fin(False, str(e))
+                print(f"Erreur impression ticket ({nom_categorie}) :", e)
             finally:
                 if socket:
                     try:
@@ -108,6 +114,7 @@ def imprimer_ticket_async(adresse_mac: str, numero_cmd: int, articles: list[str]
                         pass
 
     threading.Thread(target=_tache, daemon=True).start()
+
 
 def _construire_payload_qrcode(url: str) -> bytes:
     """Génère les commandes ESC/POS natives pour imprimer un QR Code centré."""
@@ -158,72 +165,6 @@ def imprimer_qrcode_async(adresse_mac: str, url: str):
                 out.flush()
             except Exception as e:
                 print("Erreur impression QR Code :", e)
-            finally:
-                if socket:
-                    try:
-                        socket.close()
-                    except Exception:
-                        pass
-
-    threading.Thread(target=_tache, daemon=True).start()
-
-def _construire_payload_loto(articles: list[str], total: float) -> bytes:
-    """Génère un ticket de retrait pour les cartons de loto (sans numéro d'attente)."""
-    ESC = b'\x1b'
-    GS = b'\x1d'
-    enc = 'cp858'
-
-    buf = bytearray()
-    buf.extend(ESC + b'@')
-    buf.extend(ESC + b't\x13')
-
-    # En-tête bien visible pour le stand de remise des cartons
-    buf.extend(ESC + b'a\x01')
-    buf.extend(ESC + b'E\x01')
-    buf.extend(b"ASSOCIATION - LOTO\n")
-    buf.extend(b"--------------------------------\n")
-    buf.extend(GS + b'!\x11')         # Taille double (largeur x2, hauteur x2)
-    buf.extend(b"RETRAIT CARTONS\n")
-    buf.extend(GS + b'!\x00')
-    buf.extend(ESC + b'E\x00')
-    buf.extend(b"--------------------------------\n")
-
-    # Liste des plaques / cartons achetés en gros caractères
-    buf.extend(ESC + b'a\x00')
-    buf.extend(GS + b'!\x01')         # Hauteur x2 pour une lecture rapide au stand
-    for ligne in articles:
-        buf.extend(f"{ligne}\n".encode(enc, errors='replace'))
-    buf.extend(GS + b'!\x00')
-
-    buf.extend(b"--------------------------------\n")
-    buf.extend(ESC + b'E\x01')
-    buf.extend(f"REGLE : {total:.2f} EUR\n".encode(enc))
-    buf.extend(ESC + b'E\x00')
-
-    buf.extend(ESC + b'a\x01')
-    buf.extend(b"\nPresentez ce ticket au stand\n\n\n\n")
-    return bytes(buf)
-
-def imprimer_ticket_loto_async(adresse_mac: str, articles: list[str], total: float):
-    """Imprime un ticket de retrait cartons en file d'attente sécurisée."""
-    def _tache():
-        if platform != 'android':
-            print(f"[SIMULATION TICKET LOTO] {articles} ({total:.2f} EUR)")
-            return
-        with _verrou_impression:
-            socket = None
-            try:
-                adapter = BluetoothAdapter.getDefaultAdapter()
-                device = adapter.getRemoteDevice(adresse_mac)
-                socket = device.createRfcommSocketToServiceRecord(SPP_UUID)
-                socket.connect()
-
-                payload = _construire_payload_loto(articles, total)
-                out = socket.getOutputStream()
-                out.write(payload)
-                out.flush()
-            except Exception as e:
-                print("Erreur impression ticket loto :", e)
             finally:
                 if socket:
                     try:
