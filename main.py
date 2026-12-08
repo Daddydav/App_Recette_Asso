@@ -417,32 +417,115 @@ class LotoUniversel(BoxLayout):
         popup = Popup(title="Scanner pour ouvrir la buvette", content=contenu, size_hint=(0.9, 0.75))
         btn_fermer.bind(on_press=popup.dismiss)
         popup.open()
-    
-    def reimprimer_dernier_ticket(self, instance):
-        if not self.derniere_impression:
-            self.afficher_message("Réimpression", "Aucune vente enregistrée depuis l'ouverture.")
+
+    def ouvrir_rendu_monnaie(self, instance):
+        if not any(q > 0 for q in self.cur_stats.values()):
             return
 
-        if platform != 'android' or self.mac_imprimante == "XX:XX:XX:XX:XX:XX":
-            self.afficher_message("Réimpression", "Aucune imprimante Bluetooth configurée.")
-            return
+        a_payer = round(self.cur_prix_vente, 2)
+        montant_recu = [0.0]  # Liste mutable pour modification dans les callbacks
 
-        info = self.derniere_impression
-        if info['articles_loto']:
-            imprimer_ticket_loto_async(
-                adresse_mac=self.mac_imprimante,
-                articles=info['articles_loto'],
-                total=info['total_loto']
-            )
-        if info['articles_buvette']:
-            imprimer_ticket_async(
-                adresse_mac=self.mac_imprimante,
-                numero_cmd=info['numero_buvette'],
-                articles=info['articles_buvette'],
-                total=info['total_buvette']
-            )
-    
-        self.afficher_message("Réimpression", "Le dernier ticket a été renvoyé à l'imprimante.")
+        contenu = BoxLayout(orientation='vertical', spacing=dp(8), padding=dp(12))
+
+        # 1. Total à payer & Montant reçu
+        lbl_du = Label(
+            text=f"À PAYER : {a_payer:.2f} €",
+            font_size='22sp', bold=True, size_hint_y=None, height=dp(36),
+            color=(0.3, 0.75, 1, 1)
+        )
+        contenu.add_widget(lbl_du)
+
+        lbl_recu = Label(
+            text="REÇU : 0.00 €",
+            font_size='22sp', bold=True, size_hint_y=None, height=dp(36),
+            color=(1, 1, 1, 1)
+        )
+        contenu.add_widget(lbl_recu)
+
+        # 2. Grille de pièces et billets cumulatifs (5 colonnes x 2 lignes)
+        grille_especes = GridLayout(cols=5, spacing=dp(5), size_hint_y=None, height=dp(115))
+
+        def maj_affichage():
+            recu = round(montant_recu[0], 2)
+            lbl_recu.text = f"REÇU : {recu:.2f} €"
+            diff = round(recu - a_payer, 2)
+            if diff < 0:
+                lbl_rendu.text = f"MANQUE : {abs(diff):.2f} €"
+                lbl_rendu.color = (1, 0.35, 0.35, 1)
+                btn_encaisser.disabled = True
+            else:
+                lbl_rendu.text = f"À RENDRE : {diff:.2f} €"
+                lbl_rendu.color = (0.2, 0.9, 0.3, 1)
+                btn_encaisser.disabled = False
+
+        def ajouter_espece(valeur):
+            montant_recu[0] = round(montant_recu[0] + valeur, 2)
+            maj_affichage()
+
+        def fixer_espece(valeur):
+            montant_recu[0] = round(valeur, 2)
+            maj_affichage()
+
+        # Ligne 1 : 5 pièces
+        pieces = [("0,10€", 0.1), ("0,20€", 0.2), ("0,50€", 0.5), ("1 €", 1.0), ("2 €", 2.0)]
+        for texte, val in pieces:
+            btn = Button(text=f"+{texte}", font_size='15sp', bold=True, background_color=(0.35, 0.45, 0.55, 1))
+            btn.bind(on_press=lambda _x, v=val: ajouter_espece(v))
+            grille_especes.add_widget(btn)
+
+        # Ligne 2 : 5 billets
+        billets = [("5 €", 5.0), ("10 €", 10.0), ("20 €", 20.0), ("50 €", 50.0), ("100 €", 100.0)]
+        for texte, val in billets:
+            btn = Button(text=f"+{texte}", font_size='16sp', bold=True, background_color=(0.2, 0.4, 0.65, 1))
+            btn.bind(on_press=lambda _x, v=val: ajouter_espece(v))
+            grille_especes.add_widget(btn)
+
+        contenu.add_widget(grille_especes)
+
+        # 3. Raccourcis rapides : Compte juste / Remettre à 0
+        barre_outils = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(44), spacing=dp(8))
+        btn_juste = Button(text="COMPTE JUSTE", font_size='16sp', bold=True, background_color=(0.2, 0.6, 0.4, 1))
+        btn_juste.bind(on_press=lambda _x: fixer_espece(a_payer))
+
+        btn_raz = Button(text="EFFACER (0 €)", font_size='16sp', bold=True, background_color=(0.45, 0.45, 0.45, 1))
+        btn_raz.bind(on_press=lambda _x: fixer_espece(0.0))
+
+        barre_outils.add_widget(btn_juste)
+        barre_outils.add_widget(btn_raz)
+        contenu.add_widget(barre_outils)
+
+        # 4. Affichage géant de la monnaie à rendre
+        lbl_rendu = Label(
+            text="",
+            font_size='30sp', bold=True, size_hint_y=None, height=dp(60)
+        )
+        contenu.add_widget(lbl_rendu)
+
+        # 5. Validation ou Annulation
+        actions = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(55), spacing=dp(10))
+        btn_annuler = Button(text="ANNULER", font_size='18sp', bold=True, background_color=(0.75, 0.25, 0.25, 1))
+        btn_encaisser = Button(text="ENCAISSER", font_size='20sp', bold=True, background_color=(0.1, 0.7, 0.2, 1))
+        actions.add_widget(btn_annuler)
+        actions.add_widget(btn_encaisser)
+        contenu.add_widget(actions)
+
+        maj_affichage()
+
+        popup = Popup(
+            title="Encaissement Liquide",
+            content=contenu,
+            size_hint=(0.94, 0.72),
+            auto_dismiss=False
+        )
+
+        def confirmer(_btn):
+            popup.dismiss()
+            self.valider_vente(instance, 'especes')
+
+        btn_annuler.bind(on_press=popup.dismiss)
+        btn_encaisser.bind(on_press=confirmer)
+        popup.open()
+
 
     def create_interface(self):
         self.clear_widgets()
@@ -669,11 +752,14 @@ class LotoUniversel(BoxLayout):
         actions_paiement = BoxLayout(
             orientation='horizontal', size_hint_y=None, height=dp(85), spacing=dp(10)
         )
+
         btn_especes = Button(
             text="VALIDER\nLIQUIDE", background_color=(0.1, 0.7, 0.2, 1),
             font_size='20sp', bold=True
         )
-        btn_especes.bind(on_press=lambda instance: self.valider_vente(instance, 'especes'))
+        btn_especes.bind(on_press=self.ouvrir_rendu_monnaie)
+
+
         btn_carte = Button(
             text="VALIDER\nCARTE BANCAIRE", background_color=(0.1, 0.45, 0.75, 1),
             font_size='20sp', bold=True
