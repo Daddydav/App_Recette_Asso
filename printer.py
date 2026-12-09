@@ -56,7 +56,7 @@ def _construire_payload_categorie(nom_categorie: str, articles: list[str], total
     if numero_cmd is not None:
         buf.extend(ESC + b'E\x00')
         buf.extend("COMMANDE N°\n".encode(enc))
-        buf.extend(GS + b'!\x33')     # Numéro géant
+        buf.extend(GS + b'!\x17')     # Numéro géant
         buf.extend(f"#{numero_cmd:03d}\n".encode(enc))
         buf.extend(GS + b'!\x00')
     else:
